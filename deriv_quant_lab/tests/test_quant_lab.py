@@ -37,12 +37,11 @@ class TestQuantLab(unittest.TestCase):
     def test_finite_difference_gradient_check(self) -> None:
         """Verify analytical backpropagation gradients match centered finite differences (< 1e-5)."""
         rng = np.random.default_rng(123)
-        X = rng.normal(0.0, 1.0, size=(12, 6))
+        X_base = rng.normal(0.0, 1.0, size=(12, 6)).astype(np.float64)
         y = rng.integers(0, 2, size=12).astype(np.float64)
         eps = 1e-6
 
         for activation in ("tanh", "relu"):
-            X_test = X + 0.25 if activation == "relu" else X
             model = ManualMLP(
                 input_dim=6,
                 hidden_dims=(5, 4),
@@ -50,6 +49,30 @@ class TestQuantLab(unittest.TestCase):
                 l2_reg=1e-2,
                 seed=7,
             )
+
+            X_test = X_base.copy()
+            if activation == "relu":
+                # Keep every hidden pre-activation strictly away from the z=0 kink
+                # while ensuring both active (z > 0) and inactive (z < 0) units are exercised.
+                for _ in range(500):
+                    _, pre_acts, _ = model.forward_cache(X_test)
+                    hidden_z = pre_acts[:-1]
+                    min_abs_z = min(float(np.min(np.abs(z))) for z in hidden_z)
+                    both_signs = all(
+                        bool(np.any(z > 0.0)) and bool(np.any(z < 0.0))
+                        for z in hidden_z
+                    )
+                    if min_abs_z > 2e-2 and both_signs:
+                        break
+                    X_test = rng.normal(0.0, 1.0, size=(12, 6)).astype(np.float64)
+
+                _, pre_acts, _ = model.forward_cache(X_test)
+                hidden_z = pre_acts[:-1]
+                self.assertGreater(min(float(np.min(np.abs(z))) for z in hidden_z), 1e-2)
+                for z in hidden_z:
+                    self.assertTrue(bool(np.any(z > 0.0)), "ReLU FD test must include active units")
+                    self.assertTrue(bool(np.any(z < 0.0)), "ReLU FD test must include inactive units")
+
             _, dW, db = model.compute_loss_and_grads(X_test, y)
 
             max_rel_err = 0.0

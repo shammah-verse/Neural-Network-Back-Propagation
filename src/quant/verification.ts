@@ -44,15 +44,60 @@ export function runQuantVerificationSuite(): VerificationResult[] {
     let worstRelErr = 0;
     for (const act of ['tanh', 'relu'] as const) {
       const mlp = new ManualMLP(6, [5, 4], act, 1e-2, 1e-3, 'adam', 7);
-      const { dW, db } = mlp.computeLossAndGrads(X, y);
+      let XCheck = X;
+      if (act === 'relu') {
+        let seed = 1007;
+        for (let attempt = 0; attempt < 500; attempt++) {
+          const { preActs } = mlp.forwardCache(XCheck);
+          let minAbsZ = Infinity;
+          let bothSigns = true;
+          for (let l = 0; l < preActs.length - 1; l++) {
+            let hasPos = false;
+            let hasNeg = false;
+            for (const row of preActs[l]) {
+              for (let j = 0; j < row.length; j++) {
+                minAbsZ = Math.min(minAbsZ, Math.abs(row[j]));
+                if (row[j] > 0) hasPos = true;
+                if (row[j] < 0) hasNeg = true;
+              }
+            }
+            if (!hasPos || !hasNeg) bothSigns = false;
+          }
+          if (minAbsZ > 2e-2 && bothSigns) break;
+          XCheck = X.map((_, rIdx) => {
+            const nextRow = new Float64Array(6);
+            for (let c = 0; c < 6; c++) {
+              seed = (1664525 * seed + 1013904223) >>> 0;
+              nextRow[c] = (seed / 4294967296) * 2.0 - 1.0 + (rIdx % 2 === 0 ? 0.15 : -0.15);
+            }
+            return nextRow;
+          });
+        }
+        const { preActs } = mlp.forwardCache(XCheck);
+        let minAbsZ = Infinity;
+        for (let l = 0; l < preActs.length - 1; l++) {
+          let hasPos = false;
+          let hasNeg = false;
+          for (const row of preActs[l]) {
+            for (let j = 0; j < row.length; j++) {
+              minAbsZ = Math.min(minAbsZ, Math.abs(row[j]));
+              if (row[j] > 0) hasPos = true;
+              if (row[j] < 0) hasNeg = true;
+            }
+          }
+          if (!hasPos || !hasNeg) throw new Error('ReLU verification must include active and inactive units');
+        }
+        if (minAbsZ <= 1e-2) throw new Error(`ReLU pre-activation too close to zero kink: ${minAbsZ}`);
+      }
+      const { dW, db } = mlp.computeLossAndGrads(XCheck, y);
       for (let l = 0; l < mlp.layers.length; l++) {
         const layer = mlp.layers[l];
         for (let k = 0; k < layer.w.length; k++) {
           const orig = layer.w[k];
           layer.w[k] = orig + eps;
-          const lp = mlp.computeLossAndGrads(X, y).loss;
+          const lp = mlp.computeLossAndGrads(XCheck, y).loss;
           layer.w[k] = orig - eps;
-          const lm = mlp.computeLossAndGrads(X, y).loss;
+          const lm = mlp.computeLossAndGrads(XCheck, y).loss;
           layer.w[k] = orig;
           const num = (lp - lm) / (2 * eps);
           const ana = dW[l][k];
@@ -62,9 +107,9 @@ export function runQuantVerificationSuite(): VerificationResult[] {
         for (let k = 0; k < layer.b.length; k++) {
           const orig = layer.b[k];
           layer.b[k] = orig + eps;
-          const lp = mlp.computeLossAndGrads(X, y).loss;
+          const lp = mlp.computeLossAndGrads(XCheck, y).loss;
           layer.b[k] = orig - eps;
-          const lm = mlp.computeLossAndGrads(X, y).loss;
+          const lm = mlp.computeLossAndGrads(XCheck, y).loss;
           layer.b[k] = orig;
           const num = (lp - lm) / (2 * eps);
           const ana = db[l][k];

@@ -352,7 +352,7 @@ export class ManualMLP {
     }
   }
 
-  private forwardBatch(X: readonly Float64Array[]): {
+  forwardCache(X: readonly Float64Array[]): {
     probs: number[];
     preActs: Float64Array[][];
     acts: Float64Array[][];
@@ -399,12 +399,13 @@ export class ManualMLP {
   ): { loss: number; dW: Float64Array[]; db: Float64Array[] } {
     const m = X.length;
     const numLayers = this.layers.length;
-    const { probs, preActs, acts } = this.forwardBatch(X);
+    const { preActs, acts } = this.forwardCache(X);
 
     let bce = 0;
     for (let row = 0; row < m; row++) {
-      const p = Math.max(1e-12, Math.min(1 - 1e-12, probs[row]));
-      bce -= y[row] * Math.log(p) + (1 - y[row]) * Math.log(1 - p);
+      const zOut = preActs[numLayers - 1][row][0];
+      const softplus = zOut > 0 ? zOut + Math.log1p(Math.exp(-zOut)) : Math.log1p(Math.exp(zOut));
+      bce += softplus - y[row] * zOut;
     }
     bce /= m;
 
@@ -546,11 +547,11 @@ export class ManualMLP {
         this.applyGrads(dW, db);
       }
 
-      const trProbs = this.forwardBatch(XsTrain).probs;
+      const trProbs = this.forwardCache(XsTrain).probs;
       trainLoss.push(binaryLogLoss(yTrain, trProbs));
 
       if (XsVal && yVal && yVal.length > 0) {
-        const valProbs = this.forwardBatch(XsVal).probs;
+        const valProbs = this.forwardCache(XsVal).probs;
         const vll = binaryLogLoss(yVal, valProbs);
         valLoss.push(vll);
 
@@ -579,7 +580,7 @@ export class ManualMLP {
 
   predictProba(X: readonly Float64Array[]): number[] {
     const Xs = this.scaler.transform(X);
-    const { probs } = this.forwardBatch(Xs);
+    const { probs } = this.forwardCache(Xs);
     return probs.map((p) => Math.max(1e-7, Math.min(1 - 1e-7, p)));
   }
 }

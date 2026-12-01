@@ -283,7 +283,7 @@ class ManualMLP:
 
     def forward_cache(self, X: np.ndarray) -> tuple[np.ndarray, list[np.ndarray], list[np.ndarray]]:
         """Run forward pass on already-scaled X, returning (probs, pre_acts, acts)."""
-        a = X
+        a = np.asarray(X, dtype=np.float64)
         pre_acts: list[np.ndarray] = []
         acts: list[np.ndarray] = [a]
 
@@ -305,20 +305,21 @@ class ManualMLP:
         y: np.ndarray,
     ) -> tuple[float, list[np.ndarray], list[np.ndarray]]:
         """Compute regularized binary cross-entropy loss and exact manual gradients."""
-        m = float(X.shape[0])
-        probs, pre_acts, acts = self.forward_cache(X)
-        y_col = y.reshape(-1, 1)
-        p_col = np.clip(probs.reshape(-1, 1), 1e-12, 1.0 - 1e-12)
+        X_f64 = np.asarray(X, dtype=np.float64)
+        y_col = np.asarray(y, dtype=np.float64).reshape(-1, 1)
+        m = float(X_f64.shape[0])
 
-        bce = -np.mean(y_col * np.log(p_col) + (1.0 - y_col) * np.log(1.0 - p_col))
+        _, pre_acts, acts = self.forward_cache(X_f64)
+        z_out = pre_acts[-1]
+        bce = float(np.mean(np.logaddexp(0.0, z_out) - y_col * z_out))
         l2_term = 0.5 * self.l2_reg * sum(float(np.sum(w * w)) for w in self.weights)
         total_loss = float(bce + l2_term)
 
         num_layers = len(self.weights)
-        dW: list[np.ndarray] = [np.zeros_like(w) for w in self.weights]
-        db: list[np.ndarray] = [np.zeros_like(b) for b in self.biases]
+        dW: list[np.ndarray] = [np.zeros_like(w, dtype=np.float64) for w in self.weights]
+        db: list[np.ndarray] = [np.zeros_like(b, dtype=np.float64) for b in self.biases]
 
-        # Output layer gradient: d(BCE)/d(z_L) = (a_L - y) / m
+        # Output layer gradient: d(BCE)/d(z_L) = (sigmoid(z_L) - y) / m
         dz = (acts[-1] - y_col) / m
         for i in range(num_layers - 1, -1, -1):
             a_prev = acts[i]
