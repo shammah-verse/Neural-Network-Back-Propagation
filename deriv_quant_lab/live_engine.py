@@ -13,8 +13,10 @@ import numpy as np
 
 from deriv_quant_lab.backtest_and_walkforward import (
     BaselineGateResult,
+    WalkForwardSummary,
     chronological_split,
     run_walk_forward,
+    save_walk_forward_result,
 )
 from deriv_quant_lab.contracts import (
     ContractFamily,
@@ -35,6 +37,7 @@ from deriv_quant_lab.data_feed import (
     DerivWebSocketError,
     DerivWebSocketFeed,
     SimulatedTickFeed,
+    TickStore,
     WsConnectionState,
     WsPingResult,
 )
@@ -44,6 +47,13 @@ from deriv_quant_lab.model import (
     Lag1MarkovBaseline,
     ManualMLP,
     binary_log_loss,
+)
+from deriv_quant_lab.digit_softmax import (
+    DigitSoftmaxComparisonSummary,
+    DigitSoftmaxMLP,
+    build_digit_softmax_dataset,
+    run_digit_softmax_comparison,
+    serialize_digit_softmax_comparison,
 )
 
 
@@ -80,6 +90,7 @@ class LiveQuantEngine:
         max_quote_age_sec: float = 5.0,
         kill_switch: Optional[KillSwitchConfig] = None,
         audit_dir: Path = Path("audit_logs"),
+        results_dir: Optional[Path] = None,
     ) -> None:
         self.spec = spec
         self.min_edge = min_edge
@@ -96,12 +107,15 @@ class LiveQuantEngine:
         self.kill_switch = kill_switch or KillSwitchConfig()
         self.audit_dir = audit_dir
         self.audit_dir.mkdir(parents=True, exist_ok=True)
+        self.results_dir = results_dir
 
         self.ticks: list[TickRecord] = []
         self.mlp: Optional[ManualMLP] = None
         self.markov: Optional[Lag1MarkovBaseline] = None
         self.base_rate: Optional[EmpiricalBaseRateBaseline] = None
         self.gate_result: Optional[BaselineGateResult] = None
+        self.last_wf_summary: Optional[WalkForwardSummary] = None
+        self.last_result_path: Optional[Path] = None
 
         self.killed: bool = False
         self.kill_reason: str = ""
@@ -160,9 +174,11 @@ class LiveQuantEngine:
             return "OBSERVE_ONLY"
         if self.rollout_stage == RolloutStage.STAGE_3_MICRO_PILOT:
             return "MICRO_PILOT_ACTIVE"
-        return "PAPER_ACTIVE"
+        if self.rollout_stage == RolloutStage.STAGE_2_LIVE_OBSERVE:
+            return "LIVE_OBSERVE_ACTIVE"
+        return "RESEARCH_STAGE_1"
 
-    def evaluate_gate(self, payout: float) -> BaselineGateResult:
+    def evaluate_gate(self, payout: float, source_label: str = "live") -> BaselineGateResult:
         """Run strict walk-forward gate check on buffered historical ticks."""
         n_rows = max(0, len(self.ticks) - self.spec.lookback - 1)
         train_w = min(500, max(120, int(n_rows * 0.5)))
@@ -179,12 +195,21 @@ class LiveQuantEngine:
             safety_buffer=self.safety_buffer,
             min_ev=self.min_ev,
         )
+        self.last_wf_summary = wf
         self.gate_result = wf.baseline_gate
+        if self.results_dir is not None:
+            self.last_result_path = save_walk_forward_result(
+                wf,
+                self.spec,
+                payout=payout,
+                results_dir=self.results_dir,
+                extra_meta={"source": source_label, "rollout_stage": self.rollout_stage.value},
+            )
         return wf.baseline_gate
 
-    def fit_models(self, payout: Optional[float] = None) -> None:
+    def fit_models(self, payout: Optional[float] = None, source_label: str = "live") -> None:
         if payout is not None and len(self.ticks) >= self.spec.lookback + 220:
-            self.evaluate_gate(payout)
+            self.evaluate_gate(payout, source_label=source_label)
         X, y, _, t_indices = build_dataset(self.ticks, self.spec)
         (X_tr, y_tr, idx_tr), (X_val, y_val, _), _ = chronological_split(
             X, y, t_indices, train_frac=0.7, val_frac=0.299
@@ -259,6 +284,10 @@ class LiveQuantEngine:
         proposal: ProposalQuote,
         now_epoch: Optional[float] = None,
     ) -> Optional[dict]:
+        # Live-buffer epoch deduplication: ignore duplicates and out-of-order ticks
+        if self.ticks and tick.epoch <= self.ticks[-1].epoch:
+            return None
+
         self.ticks.append(tick)
         resolved_audit: Optional[dict] = None
 
@@ -351,9 +380,10 @@ class LiveQuantEngine:
                 safety_buffer=self.safety_buffer,
                 killed=self.killed,
                 recommended_stake=rec_stake,
+                rollout_stage=self.rollout_stage,
             )
 
-            # In STAGE_2_LIVE_OBSERVE, decisions are logged as paper observations
+            # Only STAGE_3_MICRO_PILOT emits TRADE; earlier stages emit OBSERVE with stake=0.0
             self.pending = {
                 "tick": tick,
                 "action": sig.action,
@@ -441,6 +471,19 @@ def parse_args() -> argparse.Namespace:
         help="Run WebSocket ping self-test against --ws-url and --app-id, then exit",
     )
     parser.add_argument("--audit-dir", default="audit_logs", help="Directory for CSV/JSONL audit logs")
+    parser.add_argument("--data-dir", default="data", help="Directory for persistent tick CSV storage")
+    parser.add_argument("--results-dir", default="results", help="Directory for saved walk-forward JSON summaries")
+    parser.add_argument(
+        "--walkforward",
+        action="store_true",
+        help="Run per-symbol data diagnostics + chronological walk-forward (reloads data/{symbol}_ticks.csv if available), save JSON to results/, and exit",
+    )
+    parser.add_argument(
+        "--collect-ticks",
+        type=int,
+        default=0,
+        help="Optional target total ticks to collect/backfill into data/{symbol}_ticks.csv, print digit counts, and exit",
+    )
     parser.add_argument(
         "--simulate",
         action="store_true",
@@ -448,6 +491,142 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--sim-ticks", type=int, default=50, help="Number of ticks to stream in --simulate mode")
     return parser.parse_args()
+
+
+def format_walkforward_stats_lines(summary: WalkForwardSummary) -> list[str]:
+    lines: list[str] = []
+    diag = summary.diagnostics
+    if diag is not None:
+        ret_acf_str = ", ".join(f"{v:+.4f}" for v in diag.return_autocorr_lags)
+        dig_acf_str = ", ".join(f"{v:+.4f}" for v in diag.digit_autocorr_lags)
+        lines.append(
+            f"[DATA DIAG] symbol={diag.symbol} n={diag.n_ticks} digits={diag.digit_counts}"
+        )
+        lines.append(
+            f"[DATA DIAG] uniform chi2={diag.uniform_chi2:.3f} (df={diag.uniform_df}, p={diag.uniform_p_value:.4f}) | "
+            f"10x10 transition chi2={diag.transition_chi2:.3f} (df={diag.transition_df}, p={diag.transition_p_value:.4f})"
+        )
+        lines.append(
+            f"[DATA DIAG] ret_acf(1..5)=[{ret_acf_str}] LB_Q={diag.return_ljung_box_q:.3f} (p={diag.return_ljung_box_p_value:.4f}) | "
+            f"dig_acf(1..5)=[{dig_acf_str}] LB_Q={diag.digit_ljung_box_q:.3f} (p={diag.digit_ljung_box_p_value:.4f})"
+        )
+
+    def fmt_rep(label: str, rep) -> str:
+        if rep.n_trades <= 0:
+            return f"[OOS STATS] {label}: trades=0/{rep.n_samples} | hit=N/A | LL={rep.log_loss:.5f} Brier={rep.brier_score:.5f}"
+        return (
+            f"[OOS STATS] {label}: wins={rep.n_wins}/{rep.n_trades} (N={rep.n_samples}) "
+            f"hit={rep.hit_rate:.2%} 95%CI=[{rep.hit_rate_ci_low:.2%}, {rep.hit_rate_ci_high:.2%}] "
+            f"p_base={rep.p_value_vs_base:.4f} p_be={rep.p_value_vs_breakeven:.4f} | "
+            f"LL={rep.log_loss:.5f} Brier={rep.brier_score:.5f}"
+        )
+
+    lines.append(
+        f"[OOS REF] folds={summary.n_folds} test_samples={summary.total_test_samples} "
+        f"empirical_base={summary.empirical_base_rate:.4f} break_even={summary.break_even_rate:.4f}"
+    )
+    lines.append(fmt_rep("MLP(gated)", summary.mlp_report))
+    if summary.raw_mlp_report is not None:
+        lines.append(fmt_rep("MLP(raw_signal)", summary.raw_mlp_report))
+    lines.append(fmt_rep("Markov", summary.markov_report))
+    lines.append(fmt_rep("BaseRate", summary.base_rate_report))
+    return lines
+
+
+def format_digit_softmax_lines(comp: DigitSoftmaxComparisonSummary) -> list[str]:
+    lines: list[str] = [
+        f"[DIGIT-SOFTMAX 10-CLASS] folds={comp.n_folds} test_samples={comp.total_test_samples}"
+    ]
+    for rep in (comp.softmax_multiclass, comp.markov10_multiclass, comp.uniform_multiclass):
+        st = rep.top1_stats
+        lines.append(
+            f"[10-CLASS] {rep.model_name}: LL={rep.log_loss:.5f} (ref ln10={rep.uniform_log_loss_ref:.5f}) | "
+            f"top1={rep.top1_correct}/{rep.n_samples} ({rep.top1_accuracy:.2%}) "
+            f"95%CI=[{st.ci_low:.2%}, {st.ci_high:.2%}] p_vs_10%={st.p_value_vs_base:.4f} | "
+            f"OvR_ECE={rep.ovr_ece:.4%} Top_ECE={rep.top_class_ece:.4%}"
+        )
+    lines.append(
+        f"[HEAD-TO-HEAD GATE] BinaryManualMLP={'PASSED' if comp.binary_mlp_gate.passed else 'FAILED'} "
+        f"({comp.binary_mlp_gate.folds_beating_both_log_loss}/{comp.binary_mlp_gate.total_folds} LL folds) | "
+        f"DigitSoftmaxMLP(Marg)={'PASSED' if comp.softmax_marginalized_gate.passed else 'FAILED'} "
+        f"({comp.softmax_marginalized_gate.folds_beating_both_log_loss}/{comp.softmax_marginalized_gate.total_folds} LL folds)"
+    )
+    for label, rep in (
+        ("BinaryManualMLP(raw)", comp.raw_binary_mlp_report),
+        ("DigitSoftmaxMLP(marg_raw)", comp.raw_softmax_marginalized_report),
+        ("Lag1Markov(binary)", comp.markov_binary_report),
+        ("Markov10x10(marg)", comp.markov10_marginalized_report),
+        ("BaseRate", comp.base_rate_report),
+    ):
+        hit_str = (
+            f"{rep.n_wins}/{rep.n_trades} ({rep.hit_rate:.2%}, CI=[{rep.hit_rate_ci_low:.2%}, {rep.hit_rate_ci_high:.2%}], p_base={rep.p_value_vs_base:.4f})"
+            if rep.n_trades > 0
+            else f"0/{rep.n_samples}"
+        )
+        lines.append(
+            f"[HEAD-TO-HEAD BIN] {label}: LL={rep.log_loss:.5f} Brier={rep.brier_score:.5f} "
+            f"ECE={rep.ece:.4%} | sig={hit_str}"
+        )
+    return lines
+
+
+def _run_and_save_digit_softmax_walkforward(
+    ticks: list[TickRecord],
+    spec: ContractSpec,
+    payout: float,
+    results_dir: Path,
+    min_edge: float,
+    safety_buffer: float,
+    min_ev: float,
+) -> Optional[tuple[DigitSoftmaxComparisonSummary, Path, Path, Path]]:
+    if spec.family == ContractFamily.RISE_FALL:
+        return None
+    n_rows = max(0, len(ticks) - spec.lookback - 1)
+    train_w = min(500, max(120, int(n_rows * 0.5)))
+    val_w = min(150, max(40, int(n_rows * 0.15)))
+    test_w = min(150, max(40, int(n_rows * 0.15)))
+    if n_rows < train_w + val_w + test_w:
+        return None
+
+    comp = run_digit_softmax_comparison(
+        ticks,
+        spec,
+        payout=payout,
+        train_window=train_w,
+        val_window=val_w,
+        test_window=test_w,
+        active_min_edge=min_edge,
+        safety_buffer=safety_buffer,
+        min_ev=min_ev,
+    )
+
+    X_dig, y_dig, t_idx_dig = build_digit_softmax_dataset(ticks, lookback=spec.lookback)
+    (X_tr, y_tr, idx_tr), (X_val, y_val, _), _ = chronological_split(
+        X_dig, y_dig, t_idx_dig, train_frac=0.7, val_frac=0.299
+    )
+    ckpt = DigitSoftmaxMLP(lookback=spec.lookback, hidden_dims=(32, 16), activation="tanh", l2_reg=2e-3, lr=1.5e-3)
+    ckpt.fit(
+        X_tr,
+        y_tr,
+        X_val,
+        y_val,
+        epochs=60,
+        batch_size=64,
+        patience=8,
+        epoch_range=(ticks[idx_tr[0]].epoch, ticks[idx_tr[-1]].epoch),
+    )
+
+    results_dir.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time())
+    stem = f"{spec.symbol}_{spec.side.value}_{ts}_digit_softmax"
+    comp_path = results_dir / f"{stem}_comparison.json"
+    comp_path.write_text(
+        json.dumps(serialize_digit_softmax_comparison(comp, spec, payout), indent=2),
+        encoding="utf-8",
+    )
+    json_ckpt = ckpt.save_checkpoint(results_dir / f"{stem}_checkpoint.json")
+    npz_ckpt = ckpt.save_checkpoint(results_dir / f"{stem}_checkpoint.npz")
+    return comp, comp_path, json_ckpt, npz_ckpt
 
 
 def _print_ws_state(state: WsConnectionState) -> None:
@@ -474,7 +653,11 @@ async def run_ws_check(
         max_retries=max_retries,
         on_state_change=_print_ws_state,
     )
-    result = await client.ping_check()
+    try:
+        result = await client.ping_check()
+    finally:
+        await client.close()
+
     if result.ok:
         print(
             f"[WS CHECK OK] url={result.url} | attempts={result.attempts} | "
@@ -537,6 +720,7 @@ async def run_cli(args: argparse.Namespace) -> int:
             max_consecutive_losses=args.max_consec_losses,
         ),
         audit_dir=Path(args.audit_dir),
+        results_dir=Path(args.results_dir) if args.results_dir else None,
     )
 
     if args.simulate:
@@ -544,8 +728,29 @@ async def run_cli(args: argparse.Namespace) -> int:
         sim_feed = SimulatedTickFeed(symbol=spec.symbol, pip_size=pip_size)
         engine.ticks = sim_feed.generate_history(count=args.history_count)
         proposal = sim_feed.get_simulated_proposal(spec, stake=1.0)
-        engine.fit_models(payout=proposal.payout)
+        engine.fit_models(payout=proposal.payout, source_label="simulate")
         print(f"[GATE] {engine.gate_result.reason if engine.gate_result else 'N/A'}")
+        if engine.last_wf_summary is not None:
+            for line in format_walkforward_stats_lines(engine.last_wf_summary):
+                print(line)
+        if engine.last_result_path is not None:
+            print(f"[RESULTS SAVED] {engine.last_result_path}")
+        if args.walkforward:
+            ds_out = _run_and_save_digit_softmax_walkforward(
+                engine.ticks,
+                engine.spec,
+                proposal.payout,
+                Path(args.results_dir),
+                args.min_edge,
+                args.safety_buffer,
+                args.min_ev,
+            )
+            if ds_out is not None:
+                comp, comp_path, json_ckpt, npz_ckpt = ds_out
+                for line in format_digit_softmax_lines(comp):
+                    print(line)
+                print(f"[DIGIT-SOFTMAX SAVED] comparison={comp_path} ckpt_json={json_ckpt} ckpt_npz={npz_ckpt}")
+            return 0
         count = 0
         async for tk in sim_feed.stream_ticks(interval_sec=0.05):
             audit = engine.on_tick(tk, proposal)
@@ -559,6 +764,56 @@ async def run_cli(args: argparse.Namespace) -> int:
             if count >= args.sim_ticks:
                 break
         return 0
+
+    tick_store = TickStore(spec.symbol, data_dir=args.data_dir)
+    if args.walkforward:
+        cached = tick_store.load_ticks()
+        if len(cached) >= max(args.history_count, spec.lookback + 220):
+            feed = DerivWebSocketFeed(
+                app_id=args.app_id,
+                endpoint=args.ws_url,
+                max_retries=args.ws_retries,
+                on_state_change=_print_ws_state,
+            )
+            try:
+                resolved_pip = await feed.fetch_pip_size(spec.symbol)
+                spec = ContractSpec(
+                    family=spec.family,
+                    side=spec.side,
+                    symbol=spec.symbol,
+                    barrier=spec.barrier,
+                    target_digit=spec.target_digit,
+                    lookback=spec.lookback,
+                    pip_size=resolved_pip,
+                )
+                engine.spec = spec
+                proposal = await feed.fetch_proposal(spec, stake=1.0)
+            finally:
+                await feed.close()
+            engine.ticks = cached
+            engine.fit_models(payout=proposal.payout, source_label="csv_store")
+            print(f"[WALKFORWARD] Loaded {len(cached)} real ticks from {tick_store.csv_path}")
+            print(f"[GATE] {engine.gate_result.reason if engine.gate_result else 'N/A'}")
+            if engine.last_wf_summary is not None:
+                for line in format_walkforward_stats_lines(engine.last_wf_summary):
+                    print(line)
+            if engine.last_result_path is not None:
+                print(f"[RESULTS SAVED] {engine.last_result_path}")
+            ds_out = _run_and_save_digit_softmax_walkforward(
+                engine.ticks,
+                engine.spec,
+                proposal.payout,
+                Path(args.results_dir),
+                args.min_edge,
+                args.safety_buffer,
+                args.min_ev,
+            )
+            if ds_out is not None:
+                comp, comp_path, json_ckpt, npz_ckpt = ds_out
+                for line in format_digit_softmax_lines(comp):
+                    print(line)
+                print(f"[DIGIT-SOFTMAX SAVED] comparison={comp_path} ckpt_json={json_ckpt} ckpt_npz={npz_ckpt}")
+            return 0
 
     feed = DerivWebSocketFeed(
         app_id=args.app_id,
@@ -578,21 +833,78 @@ async def run_cli(args: argparse.Namespace) -> int:
             pip_size=resolved_pip,
         )
         engine.spec = spec
+        target_history = max(args.history_count, args.collect_ticks) if args.collect_ticks > 0 else args.history_count
         print(
-            f"[LIVE DERIV WS] Fetching {args.history_count} historical ticks for {spec.symbol} "
-            f"(pip_size={resolved_pip}, url={feed.url})..."
-        )
-        engine.ticks = await feed.fetch_ticks_history(spec.symbol, count=args.history_count, pip_size=resolved_pip)
-        proposal = await feed.fetch_proposal(spec, stake=1.0)
-        engine.fit_models(payout=proposal.payout)
-        print(f"[GATE] {engine.gate_result.reason if engine.gate_result else 'N/A'}")
-        print(
-            f"[LIVE PROPOSAL] {spec.side.value} payout={proposal.payout:.4f} break_even_p={proposal.break_even_p:.4f}"
+            f"[LIVE DERIV WS] Streaming {target_history} historical + live ticks for {spec.symbol} "
+            f"(pip_size={resolved_pip}, url={feed.url}, store={tick_store.csv_path})..."
         )
 
+        proposal: Optional[ProposalQuote] = None
         tick_counter = 0
         last_tick_wall_ts: Optional[float] = None
-        async for tk in feed.stream_ticks(spec.symbol, pip_size=resolved_pip):
+
+        async for kind, payload_data, stream_pip in feed.stream_ticks_with_history(
+            spec.symbol,
+            history_count=target_history,
+            pip_size=resolved_pip,
+            store=tick_store,
+        ):
+            if stream_pip != spec.pip_size:
+                spec = ContractSpec(
+                    family=spec.family,
+                    side=spec.side,
+                    symbol=spec.symbol,
+                    barrier=spec.barrier,
+                    target_digit=spec.target_digit,
+                    lookback=spec.lookback,
+                    pip_size=stream_pip,
+                )
+                engine.spec = spec
+
+            if kind == "history":
+                engine.ticks = list(payload_data)
+                if args.collect_ticks > 0 and len(engine.ticks) >= args.collect_ticks:
+                    counts = [0] * 10
+                    for t_rec in engine.ticks:
+                        counts[t_rec.last_digit] += 1
+                    print(
+                        f"[COLLECT COMPLETE] symbol={spec.symbol} total_ticks={len(engine.ticks)} "
+                        f"file={tick_store.csv_path} digit_counts={counts}"
+                    )
+                    return 0
+                proposal = await feed.fetch_proposal(spec, stake=1.0)
+                engine.fit_models(payout=proposal.payout, source_label="live")
+                print(f"[GATE] {engine.gate_result.reason if engine.gate_result else 'N/A'}")
+                print(
+                    f"[LIVE PROPOSAL] {spec.side.value} payout={proposal.payout:.4f} break_even_p={proposal.break_even_p:.4f}"
+                )
+                if engine.last_wf_summary is not None:
+                    for line in format_walkforward_stats_lines(engine.last_wf_summary):
+                        print(line)
+                if engine.last_result_path is not None:
+                    print(f"[RESULTS SAVED] {engine.last_result_path}")
+                if args.walkforward:
+                    ds_out = _run_and_save_digit_softmax_walkforward(
+                        engine.ticks,
+                        engine.spec,
+                        proposal.payout,
+                        Path(args.results_dir),
+                        args.min_edge,
+                        args.safety_buffer,
+                        args.min_ev,
+                    )
+                    if ds_out is not None:
+                        comp, comp_path, json_ckpt, npz_ckpt = ds_out
+                        for line in format_digit_softmax_lines(comp):
+                            print(line)
+                        print(f"[DIGIT-SOFTMAX SAVED] comparison={comp_path} ckpt_json={json_ckpt} ckpt_npz={npz_ckpt}")
+                    return 0
+                continue
+
+            tk: TickRecord = payload_data
+            if proposal is None:
+                proposal = await feed.fetch_proposal(spec, stake=1.0)
+
             now_wall = time.time()
             tick_counter += 1
             tick_gap = (now_wall - last_tick_wall_ts) if last_tick_wall_ts is not None else 0.0
@@ -605,6 +917,16 @@ async def run_cli(args: argparse.Namespace) -> int:
 
             audit = engine.on_tick(tk, proposal, now_epoch=effective_now)
 
+            if args.collect_ticks > 0 and len(engine.ticks) >= args.collect_ticks:
+                counts = [0] * 10
+                for t_rec in engine.ticks:
+                    counts[t_rec.last_digit] += 1
+                print(
+                    f"[COLLECT COMPLETE] symbol={spec.symbol} total_ticks={len(engine.ticks)} "
+                    f"file={tick_store.csv_path} digit_counts={counts}"
+                )
+                return 0
+
             if tick_counter % 15 == 0 or (now_wall - proposal.timestamp) > args.max_quote_age:
                 try:
                     proposal = await feed.fetch_proposal(spec, stake=1.0)
@@ -613,7 +935,7 @@ async def run_cli(args: argparse.Namespace) -> int:
 
             if audit is not None:
                 print(
-                    f"[LIVE] t={audit['epoch_t1']} q={audit['quote_t1']:.{resolved_pip}f} "
+                    f"[LIVE] t={audit['epoch_t1']} q={audit['quote_t1']:.{spec.pip_size}f} "
                     f"d={audit['digit_t1']} | {audit['action']}({audit['hold_reason']}) p={audit['p_mlp']:.4f} "
                     f"be={audit['break_even_p']:.4f} ev={audit['ev']:+.4f} y={audit['outcome']} | {engine.rolling_calibration_line()}"
                 )
@@ -622,6 +944,8 @@ async def run_cli(args: argparse.Namespace) -> int:
         if err.hint:
             print(f"[LIVE WS HINT] {err.hint}", file=sys.stderr)
         return 1
+    finally:
+        await feed.close()
     return 0
 
 

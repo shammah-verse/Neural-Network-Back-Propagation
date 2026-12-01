@@ -8,9 +8,11 @@ from deriv_quant_lab.contracts import (
     ContractFamily,
     ContractSpec,
     TickRecord,
+    break_even_prob,
     decide_signal,
     expected_value,
 )
+from deriv_quant_lab.stats_diagnostics import compute_hit_rate_stats
 
 
 EPS = 1e-12
@@ -79,6 +81,11 @@ class EvaluationReport:
     ece: float
     realized_pnl: float
     roi: float
+    n_wins: int = 0
+    hit_rate_ci_low: float = 0.0
+    hit_rate_ci_high: float = 0.0
+    p_value_vs_base: float = 1.0
+    p_value_vs_breakeven: float = 1.0
 
 
 def evaluate_predictions(
@@ -116,6 +123,10 @@ def evaluate_predictions(
 
     hit_rate = (wins / n_trades) if n_trades > 0 else 0.0
     roi = (pnl / n_trades) if n_trades > 0 else 0.0
+    empirical_base = float(np.mean(y_true)) if len(y_true) > 0 else 0.5
+    be_rate = break_even_prob(payout)
+    hit_stats = compute_hit_rate_stats(wins, n_trades, empirical_base, be_rate)
+
     return EvaluationReport(
         n_samples=len(y_true),
         n_trades=n_trades,
@@ -126,6 +137,11 @@ def evaluate_predictions(
         ece=ece,
         realized_pnl=pnl,
         roi=roi,
+        n_wins=wins,
+        hit_rate_ci_low=hit_stats.ci_low,
+        hit_rate_ci_high=hit_stats.ci_high,
+        p_value_vs_base=hit_stats.p_value_vs_base,
+        p_value_vs_breakeven=hit_stats.p_value_vs_breakeven,
     )
 
 

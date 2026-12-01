@@ -1,10 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal, Sequence
+import json
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Literal, Optional, Sequence
 import numpy as np
 
-from deriv_quant_lab.contracts import ContractSpec, TickRecord, decide_signal
+from deriv_quant_lab.contracts import ContractSpec, TickRecord, break_even_prob, decide_signal
 from deriv_quant_lab.features import ContractFeatureProfile, build_dataset, describe_contract_profile
 from deriv_quant_lab.model import (
     EmpiricalBaseRateBaseline,
@@ -12,6 +15,12 @@ from deriv_quant_lab.model import (
     Lag1MarkovBaseline,
     ManualMLP,
     evaluate_predictions,
+)
+from deriv_quant_lab.stats_diagnostics import (
+    HitRateStats,
+    SymbolDataDiagnostics,
+    compute_hit_rate_stats,
+    compute_symbol_diagnostics,
 )
 
 
@@ -57,6 +66,11 @@ class ThresholdSweepRow:
     hit_rate: float
     realized_pnl: float
     roi: float
+    n_wins: int = 0
+    hit_rate_ci_low: float = 0.0
+    hit_rate_ci_high: float = 0.0
+    p_value_vs_base: float = 1.0
+    p_value_vs_breakeven: float = 1.0
 
 
 @dataclass
@@ -70,6 +84,11 @@ class WalkForwardSummary:
     baseline_gate: BaselineGateResult
     folds: list[FoldMetric]
     threshold_sweep: list[ThresholdSweepRow]
+    diagnostics: Optional[SymbolDataDiagnostics] = None
+    raw_mlp_report: Optional[EvaluationReport] = None
+    oos_base_hit_stats: Optional[HitRateStats] = None
+    empirical_base_rate: float = 0.5
+    break_even_rate: float = 0.5
 
 
 def chronological_split(
@@ -297,8 +316,19 @@ def run_walk_forward(
                 hit_rate=rep.hit_rate,
                 realized_pnl=rep.realized_pnl,
                 roi=rep.roi,
+                n_wins=rep.n_wins,
+                hit_rate_ci_low=rep.hit_rate_ci_low,
+                hit_rate_ci_high=rep.hit_rate_ci_high,
+                p_value_vs_base=rep.p_value_vs_base,
+                p_value_vs_breakeven=rep.p_value_vs_breakeven,
             )
         )
+
+    diagnostics = compute_symbol_diagnostics(ticks, symbol=spec.symbol)
+    empirical_base = float(np.mean(y_cat)) if len(y_cat) > 0 else 0.5
+    be_rate = break_even_prob(payout)
+    oos_wins_all = int(np.sum(np.round(y_cat)))
+    oos_base_stats = compute_hit_rate_stats(oos_wins_all, len(y_cat), empirical_base, be_rate)
 
     return WalkForwardSummary(
         n_folds=fold_idx,
@@ -310,7 +340,68 @@ def run_walk_forward(
         baseline_gate=gate,
         folds=folds,
         threshold_sweep=sweep,
+        diagnostics=diagnostics,
+        raw_mlp_report=raw_mlp_rep,
+        oos_base_hit_stats=oos_base_stats,
+        empirical_base_rate=empirical_base,
+        break_even_rate=be_rate,
     )
+
+
+def serialize_walk_forward_result(
+    summary: WalkForwardSummary,
+    spec: ContractSpec,
+    payout: float,
+    extra_meta: Optional[dict] = None,
+) -> dict:
+    payload = {
+        "schema_version": 1,
+        "generated_at_epoch": int(time.time()),
+        "symbol": spec.symbol,
+        "spec": {
+            "family": spec.family.value,
+            "side": spec.side.value,
+            "symbol": spec.symbol,
+            "barrier": spec.barrier,
+            "target_digit": spec.target_digit,
+            "lookback": spec.lookback,
+            "pip_size": spec.pip_size,
+        },
+        "payout": float(payout),
+        "n_folds": summary.n_folds,
+        "total_test_samples": summary.total_test_samples,
+        "empirical_base_rate": summary.empirical_base_rate,
+        "break_even_rate": summary.break_even_rate,
+        "feature_profile": asdict(summary.feature_profile),
+        "baseline_gate": asdict(summary.baseline_gate),
+        "mlp_report": asdict(summary.mlp_report),
+        "raw_mlp_report": asdict(summary.raw_mlp_report) if summary.raw_mlp_report is not None else None,
+        "markov_report": asdict(summary.markov_report),
+        "base_rate_report": asdict(summary.base_rate_report),
+        "oos_base_hit_stats": summary.oos_base_hit_stats.to_dict() if summary.oos_base_hit_stats is not None else None,
+        "diagnostics": summary.diagnostics.to_dict() if summary.diagnostics is not None else None,
+        "folds": [asdict(f) for f in summary.folds],
+        "threshold_sweep": [asdict(r) for r in summary.threshold_sweep],
+    }
+    if extra_meta:
+        payload["meta"] = dict(extra_meta)
+    return payload
+
+
+def save_walk_forward_result(
+    summary: WalkForwardSummary,
+    spec: ContractSpec,
+    payout: float,
+    results_dir: Path | str = "results",
+    extra_meta: Optional[dict] = None,
+) -> Path:
+    out_dir = Path(results_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time())
+    out_path = out_dir / f"{spec.symbol}_{spec.side.value}_{ts}_walkforward.json"
+    data = serialize_walk_forward_result(summary, spec, payout, extra_meta=extra_meta)
+    out_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return out_path
 
 
 # ---------------------------------------------------------------------------

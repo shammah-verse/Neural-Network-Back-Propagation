@@ -1,4 +1,5 @@
-import { ContractFamily, ContractSpec, TickRecord, decideSignal } from './contracts';
+import { ContractFamily, ContractSpec, TickRecord, breakEvenProb, decideSignal } from './contracts';
+import { computeHitRateStats } from './statsDiagnostics';
 
 function sigmoid(z: number): number {
   const zc = Math.max(-40, Math.min(40, z));
@@ -113,8 +114,13 @@ export function expectedCalibrationError(
 export interface EvaluationReport {
   nSamples: number;
   nTrades: number;
+  nWins: number;
   tradeRate: number;
   hitRate: number;
+  hitRateCiLow: number;
+  hitRateCiHigh: number;
+  pValueVsBase: number;
+  pValueVsBreakeven: number;
   logLoss: number;
   brierScore: number;
   ece: number;
@@ -139,7 +145,9 @@ export function evaluatePredictions(
   let nTrades = 0;
   let wins = 0;
   let pnl = 0;
+  let ySum = 0;
   for (let i = 0; i < yTrue.length; i++) {
+    ySum += yTrue[i];
     const sig = decideSignal({
       prob: yProb[i],
       payout,
@@ -159,11 +167,20 @@ export function evaluatePredictions(
     }
   }
 
+  const empiricalBase = yTrue.length > 0 ? ySum / yTrue.length : 0.5;
+  const beRate = breakEvenProb(payout);
+  const hitStats = computeHitRateStats(wins, nTrades, empiricalBase, beRate);
+
   return {
     nSamples: yTrue.length,
     nTrades,
+    nWins: wins,
     tradeRate: nTrades / Math.max(1, yTrue.length),
-    hitRate: nTrades > 0 ? wins / nTrades : 0,
+    hitRate: hitStats.hitRate,
+    hitRateCiLow: hitStats.ciLow,
+    hitRateCiHigh: hitStats.ciHigh,
+    pValueVsBase: hitStats.pValueVsBase,
+    pValueVsBreakeven: hitStats.pValueVsBreakeven,
     logLoss: ll,
     brierScore: bs,
     ece,

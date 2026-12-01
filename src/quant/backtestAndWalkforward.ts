@@ -1,4 +1,4 @@
-import { ContractSpec, TickRecord, decideSignal } from './contracts';
+import { ContractSpec, TickRecord, breakEvenProb, decideSignal } from './contracts';
 import { ContractFeatureProfile, buildDataset, describeContractProfile } from './features';
 import {
   EmpiricalBaseRateBaseline,
@@ -7,6 +7,12 @@ import {
   ManualMLP,
   evaluatePredictions,
 } from './model';
+import {
+  HitRateStats,
+  SymbolDataDiagnostics,
+  computeHitRateStats,
+  computeSymbolDiagnostics,
+} from './statsDiagnostics';
 
 export interface BaselineGateResult {
   passed: boolean;
@@ -25,8 +31,13 @@ export interface BaselineGateResult {
 export interface ThresholdSweepRow {
   minEdge: number;
   nTrades: number;
+  nWins: number;
   tradeRate: number;
   hitRate: number;
+  hitRateCiLow: number;
+  hitRateCiHigh: number;
+  pValueVsBase: number;
+  pValueVsBreakeven: number;
   realizedPnl: number;
   roi: number;
 }
@@ -53,6 +64,7 @@ export interface WalkForwardSummary {
   totalTestSamples: number;
   featureProfile: ContractFeatureProfile;
   mlpReport: EvaluationReport;
+  rawMlpReport: EvaluationReport;
   markovReport: EvaluationReport;
   baseRateReport: EvaluationReport;
   baselineGate: BaselineGateResult;
@@ -60,6 +72,10 @@ export interface WalkForwardSummary {
   folds: FoldMetric[];
   lastTrainLoss: number[];
   lastValLoss: number[];
+  diagnostics: SymbolDataDiagnostics;
+  oosBaseHitStats: HitRateStats;
+  empiricalBaseRate: number;
+  breakEvenRate: number;
 }
 
 export function chronologicalSplit(
@@ -284,18 +300,31 @@ export function runWalkForward(
     return {
       minEdge: me,
       nTrades: rep.nTrades,
+      nWins: rep.nWins,
       tradeRate: rep.tradeRate,
       hitRate: rep.hitRate,
+      hitRateCiLow: rep.hitRateCiLow,
+      hitRateCiHigh: rep.hitRateCiHigh,
+      pValueVsBase: rep.pValueVsBase,
+      pValueVsBreakeven: rep.pValueVsBreakeven,
       realizedPnl: rep.realizedPnl,
       roi: rep.roi,
     };
   });
+
+  const diagnostics = computeSymbolDiagnostics(ticks, spec.symbol);
+  let yWinsTotal = 0;
+  for (const yv of allYTrue) yWinsTotal += Math.round(yv);
+  const empiricalBaseRate = allYTrue.length > 0 ? yWinsTotal / allYTrue.length : 0.5;
+  const breakEvenRate = breakEvenProb(payout);
+  const oosBaseHitStats = computeHitRateStats(yWinsTotal, allYTrue.length, empiricalBaseRate, breakEvenRate);
 
   return {
     nFolds: foldIdx,
     totalTestSamples: allYTrue.length,
     featureProfile,
     mlpReport,
+    rawMlpReport,
     markovReport,
     baseRateReport,
     baselineGate,
@@ -303,6 +332,48 @@ export function runWalkForward(
     folds,
     lastTrainLoss,
     lastValLoss,
+    diagnostics,
+    oosBaseHitStats,
+    empiricalBaseRate,
+    breakEvenRate,
+  };
+}
+
+export function serializeWalkForwardResult(
+  summary: WalkForwardSummary,
+  spec: ContractSpec,
+  payout: number,
+  extraMeta?: Record<string, unknown>
+): Record<string, unknown> {
+  return {
+    schema_version: 1,
+    generated_at_epoch: Math.floor(Date.now() / 1000),
+    symbol: spec.symbol,
+    spec: {
+      family: spec.family,
+      side: spec.side,
+      symbol: spec.symbol,
+      barrier: spec.barrier,
+      target_digit: spec.targetDigit,
+      lookback: spec.lookback,
+      pip_size: spec.pipSize,
+    },
+    payout,
+    n_folds: summary.nFolds,
+    total_test_samples: summary.totalTestSamples,
+    empirical_base_rate: summary.empiricalBaseRate,
+    break_even_rate: summary.breakEvenRate,
+    feature_profile: summary.featureProfile,
+    baseline_gate: summary.baselineGate,
+    mlp_report: summary.mlpReport,
+    raw_mlp_report: summary.rawMlpReport,
+    markov_report: summary.markovReport,
+    base_rate_report: summary.baseRateReport,
+    oos_base_hit_stats: summary.oosBaseHitStats,
+    diagnostics: summary.diagnostics,
+    folds: summary.folds,
+    threshold_sweep: summary.thresholdSweep,
+    ...(extraMeta ? { meta: extraMeta } : {}),
   };
 }
 

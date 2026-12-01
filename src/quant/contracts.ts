@@ -62,7 +62,7 @@ export interface ProposalQuote {
 }
 
 export interface SignalDecision {
-  action: 'TRADE' | 'HOLD';
+  action: 'TRADE' | 'OBSERVE' | 'HOLD';
   holdReason: HoldReason;
   predictedProb: number;
   breakEvenP: number;
@@ -118,9 +118,19 @@ export function validateContractSpec(spec: ContractSpec): void {
   }
 }
 
+export function formatQuoteFixed(price: number, pipSize: number): string {
+  if (!Number.isFinite(price)) {
+    throw new Error(`price must be finite, got ${price}`);
+  }
+  if (!Number.isInteger(pipSize) || pipSize < 0 || pipSize > 8) {
+    throw new Error(`pipSize must be an integer in [0, 8], got ${pipSize}`);
+  }
+  return price.toFixed(pipSize);
+}
+
 export function extractLastDigit(price: number, pipSize: number): number {
-  const scaled = Math.round(price * Math.pow(10, pipSize));
-  return Math.abs(scaled) % 10;
+  const fixed = formatQuoteFixed(price, pipSize);
+  return Number(fixed.charAt(fixed.length - 1));
 }
 
 export function normalizeTicks(epochs: number[], quotes: number[], pipSize: number): TickRecord[] {
@@ -227,6 +237,7 @@ export interface SignalGateOptions {
   safetyBuffer?: number;
   killed?: boolean;
   recommendedStake?: number;
+  rolloutStage?: RolloutStage;
 }
 
 export function decideSignal(opts: SignalGateOptions): SignalDecision {
@@ -241,6 +252,7 @@ export function decideSignal(opts: SignalGateOptions): SignalDecision {
     safetyBuffer = 0.0,
     killed = false,
     recommendedStake = 1.0,
+    rolloutStage = 'STAGE_3_MICRO_PILOT',
   } = opts;
 
   const be = breakEvenProb(payout);
@@ -321,6 +333,21 @@ export function decideSignal(opts: SignalGateOptions): SignalDecision {
       requiredProb: reqP,
       recommendedStake: 0,
       reason: `EV=${ev >= 0 ? '+' : ''}${ev.toFixed(4)} <= min_ev ${minEv.toFixed(4)}`,
+    };
+  }
+
+  if (rolloutStage !== 'STAGE_3_MICRO_PILOT') {
+    return {
+      action: 'OBSERVE',
+      holdReason: 'none',
+      predictedProb: prob,
+      breakEvenP: be,
+      netMultipleB: b,
+      edge,
+      expectedValue: ev,
+      requiredProb: reqP,
+      recommendedStake: 0,
+      reason: `${rolloutStage} OBSERVE (would-have-traded): p=${prob.toFixed(4)} > ${reqP.toFixed(4)}, EV=${ev >= 0 ? '+' : ''}${ev.toFixed(4)}`,
     };
   }
 

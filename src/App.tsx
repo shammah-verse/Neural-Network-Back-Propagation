@@ -25,7 +25,12 @@ import {
   SimulatedTickGenerator,
   WsConnectionState,
   buildDerivWsUrl,
+  formatCollectedTicksCsv,
   getSimulatedPayout,
+  isLegacyV3Endpoint,
+  loadTicksFromLocalStorage,
+  mergeDeduplicatedTicks,
+  saveTicksToLocalStorage,
 } from './quant/dataFeed';
 import { buildDataset, buildFeatureVectorAt } from './quant/features';
 import {
@@ -39,7 +44,14 @@ import {
   WalkForwardSummary,
   chronologicalSplit,
   runWalkForward,
+  serializeWalkForwardResult,
 } from './quant/backtestAndWalkforward';
+import {
+  DigitSoftmaxComparisonSummary,
+  DigitSoftmaxMLP,
+  buildDigitSoftmaxDataset,
+  runDigitSoftmaxComparison,
+} from './quant/digitSoftmax';
 import {
   CalibrationChart,
   LivePriceSparkline,
@@ -62,7 +74,7 @@ interface LiveAuditRow {
   digitT1: number;
   rolloutStage: RolloutStage;
   sessionStatus: string;
-  action: 'TRADE' | 'HOLD';
+  action: 'TRADE' | 'OBSERVE' | 'HOLD';
   holdReason: HoldReason;
   stake: number;
   pMlp: number;
@@ -80,7 +92,7 @@ interface LiveAuditRow {
 
 interface PendingScore {
   tick: TickRecord;
-  action: 'TRADE' | 'HOLD';
+  action: 'TRADE' | 'OBSERVE' | 'HOLD';
   holdReason: HoldReason;
   stake: number;
   pMlp: number;
@@ -152,12 +164,14 @@ export default function App() {
   const [ticks, setTicks] = useState<TickRecord[]>([]);
   const [proposal, setProposal] = useState<ProposalQuote | null>(null);
   const [wfSummary, setWfSummary] = useState<WalkForwardSummary | null>(null);
+  const [digitSoftmaxSummary, setDigitSoftmaxSummary] = useState<DigitSoftmaxComparisonSummary | null>(null);
   const [wfRunning, setWfRunning] = useState(false);
   const [wfError, setWfError] = useState<string | null>(null);
 
   // Live streaming & Kill-switch state
   const [streamStatus, setStreamStatus] = useState<'idle' | 'connecting' | 'reconnecting' | 'streaming' | 'error'>('idle');
   const [streamError, setStreamError] = useState<string | null>(null);
+  const [proposalWarning, setProposalWarning] = useState<string | null>(null);
   const [wsConnState, setWsConnState] = useState<WsConnectionState | null>(null);
   const [wfDiag, setWfDiag] = useState<{
     message: string;
@@ -181,6 +195,7 @@ export default function App() {
 
   // Refs for closed-loop live scoring
   const ticksRef = useRef<TickRecord[]>([]);
+  const tickSourcesRef = useRef<string[]>([]);
   const mlpRef = useRef<ManualMLP | null>(null);
   const markovRef = useRef<Lag1MarkovBaseline | null>(null);
   const baseRef = useRef<EmpiricalBaseRateBaseline | null>(null);
@@ -196,6 +211,7 @@ export default function App() {
   const resolvedBasePRef = useRef<number[]>([]);
   const ticksSinceRetrainRef = useRef<number>(0);
   const stopStreamRef = useRef<(() => void) | null>(null);
+  const wsClientRef = useRef<DerivWebSocketClient | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const lastLiveTickAtMsRef = useRef<number | null>(null);
 
@@ -221,6 +237,10 @@ export default function App() {
       stopStreamRef.current();
       stopStreamRef.current = null;
     }
+    if (wsClientRef.current) {
+      wsClientRef.current.close();
+      wsClientRef.current = null;
+    }
     setStreamStatus('idle');
   }, []);
 
@@ -233,25 +253,62 @@ export default function App() {
     setKillReason('');
   };
 
-  const fitLiveModels = useCallback((tickBuffer: TickRecord[], currentSpec: ContractSpec) => {
-    if (tickBuffer.length < currentSpec.lookback + 60) return;
-    const ds = buildDataset(tickBuffer, currentSpec);
-    const split = chronologicalSplit(ds.X, ds.y, ds.tickIndices, 0.7, 0.295);
-    const mlp = new ManualMLP(ds.X[0].length, [24, 12], 'tanh', 2e-3, 1.5e-3, 'adam', 42);
-    mlp.fit(split.train.X, split.train.y, split.val.X, split.val.y, 45, 64, 7);
-    const base = new EmpiricalBaseRateBaseline().fit(split.train.y);
-    const markov = new Lag1MarkovBaseline(currentSpec).fit(tickBuffer, split.train.idx, split.train.y);
-    mlpRef.current = mlp;
-    baseRef.current = base;
-    markovRef.current = markov;
-    ticksSinceRetrainRef.current = 0;
-  }, []);
+  const fitLiveModels = useCallback(
+    (tickBuffer: TickRecord[], currentSpec: ContractSpec, payout?: number) => {
+      if (payout !== undefined && tickBuffer.length >= currentSpec.lookback + 220) {
+        const nRows = Math.max(0, tickBuffer.length - currentSpec.lookback - 1);
+        const trainWindow = Math.min(500, Math.max(120, Math.floor(nRows * 0.5)));
+        const valWindow = Math.min(150, Math.max(40, Math.floor(nRows * 0.15)));
+        const testWindow = Math.min(150, Math.max(40, Math.floor(nRows * 0.15)));
+        const wf = runWalkForward(tickBuffer, currentSpec, payout, {
+          trainWindow,
+          valWindow,
+          testWindow,
+          expanding: false,
+          activeMinEdge: minEdge,
+          safetyBuffer: 0.0,
+          minEv,
+          hiddenDims: [24, 12],
+          seed: 42,
+        });
+        gateRef.current = wf.baselineGate;
+        setWfSummary(wf);
+      }
+
+      if (tickBuffer.length < currentSpec.lookback + 60) return;
+      const ds = buildDataset(tickBuffer, currentSpec);
+      const split = chronologicalSplit(ds.X, ds.y, ds.tickIndices, 0.7, 0.295);
+      const mlp = new ManualMLP(ds.X[0].length, [24, 12], 'tanh', 2e-3, 1.5e-3, 'adam', 42);
+      mlp.fit(split.train.X, split.train.y, split.val.X, split.val.y, 45, 64, 7);
+      const base = new EmpiricalBaseRateBaseline().fit(split.train.y);
+      const markov = new Lag1MarkovBaseline(currentSpec).fit(tickBuffer, split.train.idx, split.train.y);
+      mlpRef.current = mlp;
+      baseRef.current = base;
+      markovRef.current = markov;
+      ticksSinceRetrainRef.current = 0;
+    },
+    [minEdge, minEv]
+  );
 
   const processIncomingTick = useCallback(
     (tk: TickRecord, activeProposal: ProposalQuote, currentSpec: ContractSpec) => {
-      const nextBuffer = [...ticksRef.current, tk].slice(-2500);
+      // Live-buffer epoch deduplication: ignore duplicates and out-of-order ticks
+      const prevBuf = ticksRef.current;
+      if (prevBuf.length > 0 && tk.epoch <= prevBuf[prevBuf.length - 1].epoch) {
+        return;
+      }
+
+      const nextBuffer = [...prevBuf, tk].slice(-5000);
+      const nextSources = [
+        ...tickSourcesRef.current,
+        activeProposal.isSimulated ? 'simulate' : 'live',
+      ].slice(-5000);
       ticksRef.current = nextBuffer;
+      tickSourcesRef.current = nextSources;
       setTicks(nextBuffer);
+      if (!activeProposal.isSimulated) {
+        saveTicksToLocalStorage(currentSpec.symbol, nextBuffer, nextSources);
+      }
 
       // 1. Resolve pending score from tick t using newly arrived tick t+1
       const pend = pendingRef.current;
@@ -332,10 +389,10 @@ export default function App() {
         setAuditRows((prev) => [row, ...prev].slice(0, 200));
       }
 
-      // 2. Retrain chronologically if needed
+      // 2. Retrain chronologically & re-evaluate baseline gate on every live retrain
       ticksSinceRetrainRef.current += 1;
       if (!mlpRef.current || ticksSinceRetrainRef.current >= retrainEvery) {
-        fitLiveModels(nextBuffer, currentSpec);
+        fitLiveModels(nextBuffer, currentSpec, activeProposal.payout);
       }
 
       // 3. Score current tick t for tick t+1
@@ -381,6 +438,7 @@ export default function App() {
           safetyBuffer: 0.0,
           killed: killedRef.current,
           recommendedStake: recStake,
+          rolloutStage,
         });
 
         const nextPend: PendingScore = {
@@ -452,6 +510,7 @@ export default function App() {
           safetyBuffer: 0.0,
           killed: killedRef.current,
           recommendedStake: pend.stake,
+          rolloutStage,
         });
         const nextPend: PendingScore = {
           ...pend,
@@ -465,7 +524,7 @@ export default function App() {
     }, 1000);
 
     return () => window.clearInterval(timer);
-  }, [feedMode, maxQuoteAgeSec, minEdge, minEv, streamStatus]);
+  }, [feedMode, maxQuoteAgeSec, minEdge, minEv, rolloutStage, streamStatus]);
 
   // Execute Walk-Forward Validation & Baseline Gatekeeper
   const handleRunWalkForward = useCallback(async () => {
@@ -473,6 +532,7 @@ export default function App() {
     setWfRunning(true);
     setWfError(null);
     setWfDiag(null);
+    setDigitSoftmaxSummary(null);
     setStreamError(null);
     setStreamDiag(null);
     setWsConnState(null);
@@ -492,14 +552,18 @@ export default function App() {
         const client = new DerivWebSocketClient(appId, wsEndpoint, {
           onStateChange: setWsConnState,
         });
-        const { ticks: fetched, pipSize: resolvedPip } = await client.fetchTicksHistory(
-          symbol,
-          1200,
-          controller.signal
-        );
-        const liveSpec = { ...spec, pipSize: resolvedPip };
-        activeProp = await client.fetchProposal(liveSpec, 1.0, controller.signal);
-        histTicks = fetched;
+        try {
+          const { ticks: fetched, pipSize: resolvedPip } = await client.fetchTicksHistory(
+            symbol,
+            1200,
+            controller.signal
+          );
+          const liveSpec = { ...spec, pipSize: resolvedPip };
+          activeProp = await client.fetchProposal(liveSpec, 1.0, controller.signal);
+          histTicks = fetched;
+        } finally {
+          client.close();
+        }
       } else {
         const autocorr = simRegime === 'weak_markov' ? 0.18 : 0.0;
         const gen = new SimulatedTickGenerator(pipSize, 42, 1000.0, autocorr);
@@ -507,8 +571,13 @@ export default function App() {
         activeProp = gen.getSimulatedProposal(spec, 1.0);
       }
 
+      const initSources = histTicks.map(() => (feedMode === 'live' ? 'history' : 'simulate'));
       ticksRef.current = histTicks;
+      tickSourcesRef.current = initSources;
       setTicks(histTicks);
+      if (feedMode === 'live') {
+        saveTicksToLocalStorage(symbol, histTicks, initSources);
+      }
       proposalRef.current = activeProp;
       setProposal(activeProp);
       setAuditRows([]);
@@ -517,7 +586,7 @@ export default function App() {
       lastLiveTickAtMsRef.current = null;
 
       const resolvedSpec = { ...spec, pipSize: histTicks[0]?.pipSize ?? pipSize };
-      fitLiveModels(histTicks, resolvedSpec);
+      fitLiveModels(histTicks, resolvedSpec, activeProp.payout);
 
       const summary = runWalkForward(histTicks, resolvedSpec, activeProp.payout, {
         trainWindow: 500,
@@ -532,6 +601,21 @@ export default function App() {
       });
       gateRef.current = summary.baselineGate;
       setWfSummary(summary);
+      if (resolvedSpec.family !== ContractFamily.RISE_FALL) {
+        const comp = runDigitSoftmaxComparison(histTicks, resolvedSpec, activeProp.payout, {
+          trainWindow: 500,
+          valWindow: 150,
+          testWindow: 150,
+          expanding: false,
+          activeMinEdge: minEdge,
+          safetyBuffer: 0.0,
+          minEv,
+          seed: 42,
+        });
+        setDigitSoftmaxSummary(comp);
+      } else {
+        setDigitSoftmaxSummary(null);
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
@@ -571,6 +655,7 @@ export default function App() {
     // Cleanly tear down any stale socket, listeners, or retry timers before opening a new connection
     stopStream();
     setStreamError(null);
+    setProposalWarning(null);
     setStreamDiag(null);
     setWsConnState(null);
     setStreamStatus('connecting');
@@ -587,12 +672,14 @@ export default function App() {
       const autocorr = simRegime === 'weak_markov' ? 0.18 : 0.0;
       const gen = new SimulatedTickGenerator(pipSize, 101, 1000.0, autocorr);
       const hist = ticksRef.current.length >= 400 ? ticksRef.current : gen.generateHistory(1000);
+      const simSources = hist.map(() => 'simulate');
       ticksRef.current = hist;
+      tickSourcesRef.current = simSources;
       setTicks(hist);
       const simProp = gen.getSimulatedProposal(spec, 1.0);
       proposalRef.current = simProp;
       setProposal(simProp);
-      fitLiveModels(hist, spec);
+      fitLiveModels(hist, spec, simProp.payout);
       setStreamStatus('streaming');
 
       const timer = window.setInterval(() => {
@@ -638,41 +725,65 @@ export default function App() {
       const client = new DerivWebSocketClient(appId, wsEndpoint, {
         onStateChange: handleWsState,
       });
-      const { ticks: hist, pipSize: resolvedPip } = await client.fetchTicksHistory(
+      wsClientRef.current = client;
+
+      const refreshProposal = (liveSpec: ContractSpec, context: string, reevaluateOnInitial = false) => {
+        client
+          .fetchProposal(liveSpec, 1.0, controller.signal)
+          .then((p) => {
+            if (controller.signal.aborted) return;
+            proposalRef.current = p;
+            setProposal(p);
+            setProposalWarning(null);
+            if (reevaluateOnInitial && ticksRef.current.length >= liveSpec.lookback + 220) {
+              fitLiveModels(ticksRef.current, liveSpec, p.payout);
+            }
+          })
+          .catch((err) => {
+            if (err instanceof DOMException && err.name === 'AbortError') return;
+            const msg = err instanceof Error ? err.message : String(err);
+            console.warn(`[DerivWS] Proposal refresh failed (${context}):`, err);
+            setProposalWarning(`Proposal refresh failed (${context}): ${msg}`);
+          });
+      };
+
+      let liveSpec: ContractSpec = { ...spec };
+      let tickCount = 0;
+
+      const unsub = client.subscribeHistoryAndTicks(
         symbol,
         900,
-        controller.signal
-      );
-      if (controller.signal.aborted) return;
-
-      const liveSpec = { ...spec, pipSize: resolvedPip };
-      const liveProp = await client.fetchProposal(liveSpec, 1.0, controller.signal);
-      if (controller.signal.aborted) return;
-
-      ticksRef.current = hist;
-      setTicks(hist);
-      proposalRef.current = liveProp;
-      setProposal(liveProp);
-      lastLiveTickAtMsRef.current = Date.now();
-      fitLiveModels(hist, liveSpec);
-
-      let tickCount = 0;
-      const unsub = client.subscribeTicks(
-        symbol,
-        resolvedPip,
+        (hist, resolvedPip) => {
+          if (controller.signal.aborted) return;
+          liveSpec = { ...spec, pipSize: resolvedPip };
+          const cached = loadTicksFromLocalStorage(symbol);
+          let mergedTicks = hist;
+          let mergedSources = hist.map(() => 'history');
+          if (cached.ticks.length > 0) {
+            const merged = mergeDeduplicatedTicks(cached.ticks, hist, 5000);
+            mergedTicks = merged.ticks;
+            mergedSources = [
+              ...cached.sources,
+              ...merged.added.map(() => 'backfill'),
+            ].slice(-5000);
+          }
+          ticksRef.current = mergedTicks;
+          tickSourcesRef.current = mergedSources;
+          setTicks(mergedTicks);
+          saveTicksToLocalStorage(symbol, mergedTicks, mergedSources);
+          lastLiveTickAtMsRef.current = Date.now();
+          fitLiveModels(mergedTicks, liveSpec, proposalRef.current?.payout);
+          refreshProposal(liveSpec, 'initial', true);
+        },
         (tk) => {
+          if (controller.signal.aborted) return;
           tickCount += 1;
+          const activeSpec = { ...spec, pipSize: tk.pipSize };
           if (tickCount % 15 === 0) {
-            client
-              .fetchProposal(liveSpec, 1.0, controller.signal)
-              .then((p) => {
-                proposalRef.current = p;
-                setProposal(p);
-              })
-              .catch(() => {});
+            refreshProposal(activeSpec, `tick #${tickCount}`);
           }
           if (proposalRef.current) {
-            processIncomingTick(tk, proposalRef.current, liveSpec);
+            processIncomingTick(tk, proposalRef.current, activeSpec);
           }
         },
         (err) => {
@@ -704,13 +815,7 @@ export default function App() {
           setStreamError(null);
           setStreamDiag(null);
           // Refresh proposal quote immediately on (re)connect
-          client
-            .fetchProposal(liveSpec, 1.0, controller.signal)
-            .then((p) => {
-              proposalRef.current = p;
-              setProposal(p);
-            })
-            .catch(() => {});
+          refreshProposal(liveSpec, 'reconnect');
         },
         handleWsState
       );
@@ -738,7 +843,7 @@ export default function App() {
         setStreamDiag({
           message: msg,
           endpoint: wsEndpoint,
-          appId,
+          appId: isLegacyV3Endpoint(wsEndpoint) ? appId : '',
         });
       }
       setStreamStatus('error');
@@ -791,7 +896,63 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
+  const handleExportTicksCsv = () => {
+    if (ticksRef.current.length === 0) return;
+    const content = formatCollectedTicksCsv(symbol, ticksRef.current, tickSourcesRef.current);
+    const blob = new Blob([content], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${symbol}_ticks.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const activePayout = proposal?.payout ?? getSimulatedPayout(spec);
+
+  const handleExportWalkForwardJson = () => {
+    if (!wfSummary) return;
+    const payload = serializeWalkForwardResult(wfSummary, spec, activePayout, {
+      feedMode,
+      rolloutStage,
+      digitSoftmaxComparison: digitSoftmaxSummary ?? undefined,
+    });
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${symbol}_${side}_walkforward.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportDigitSoftmaxCheckpoint = () => {
+    const curTicks = ticksRef.current;
+    if (curTicks.length < lookback + 60) return;
+    const ds = buildDigitSoftmaxDataset(curTicks, lookback);
+    const split = chronologicalSplit(ds.X, ds.yDigits, ds.tickIndices, 0.7, 0.299);
+    const startEpoch = curTicks[split.train.idx[0]].epoch;
+    const endEpoch = curTicks[split.train.idx[split.train.idx.length - 1]].epoch;
+    const model = new DigitSoftmaxMLP(lookback, [32, 16], 'tanh', 2e-3, 1.5e-3, 'adam', 42);
+    model.fit(
+      split.train.X,
+      split.train.y,
+      split.val.X,
+      split.val.y,
+      45,
+      64,
+      7,
+      [startEpoch, endEpoch]
+    );
+    const ckpt = model.toJSON();
+    const blob = new Blob([JSON.stringify(ckpt, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${symbol}_digit_softmax_checkpoint.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
   const activeBE = breakEvenProb(activePayout);
 
   return (
@@ -915,16 +1076,22 @@ export default function App() {
 
             {feedMode === 'live' ? (
               <div className="space-y-2.5">
-                <label className="block">
-                  <span className="text-xs font-medium text-slate-600">Deriv App ID</span>
-                  <input
-                    type="text"
-                    value={appId}
-                    onChange={(e) => setAppId(e.target.value)}
-                    placeholder="1089"
-                    className="mt-1 w-full px-3 py-1.5 text-sm font-mono bg-white border border-slate-200 rounded-md"
-                  />
-                </label>
+                {isLegacyV3Endpoint(wsEndpoint) ? (
+                  <label className="block">
+                    <span className="text-xs font-medium text-slate-600">Deriv App ID (Legacy /websockets/v3)</span>
+                    <input
+                      type="text"
+                      value={appId}
+                      onChange={(e) => setAppId(e.target.value)}
+                      placeholder="1089"
+                      className="mt-1 w-full px-3 py-1.5 text-sm font-mono bg-white border border-slate-200 rounded-md"
+                    />
+                  </label>
+                ) : (
+                  <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                    Public market-data gateway (no <span className="font-mono">app_id</span> required).
+                  </div>
+                )}
 
                 <label className="block">
                   <span className="text-xs font-medium text-slate-600">WebSocket Endpoint</span>
@@ -1414,7 +1581,7 @@ export default function App() {
                       className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      CSV
+                      Audit CSV
                     </button>
                     <button
                       type="button"
@@ -1424,6 +1591,15 @@ export default function App() {
                     >
                       <Download className="w-3.5 h-3.5" />
                       JSONL
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportTicksCsv}
+                      disabled={ticks.length === 0}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Ticks CSV
                     </button>
                   </div>
                 </div>
@@ -1464,6 +1640,12 @@ export default function App() {
                     >
                       Retry Now
                     </button>
+                  </div>
+                )}
+
+                {proposalWarning && (
+                  <div className="mb-4 px-4 py-2.5 bg-amber-50 border border-amber-200 rounded-md text-xs text-amber-900 font-mono">
+                    <strong>Proposal Warning:</strong> {proposalWarning} (stale-quote safety gate remains active).
                   </div>
                 )}
 
@@ -1527,7 +1709,11 @@ export default function App() {
                     <div className="text-xs text-slate-500">Signal Gate &amp; Hold Reason</div>
                     <div
                       className={`text-xl font-bold font-mono mt-1 ${
-                        pendingScore?.action === 'TRADE' ? 'text-emerald-700' : 'text-slate-900'
+                        pendingScore?.action === 'TRADE'
+                          ? 'text-emerald-700'
+                          : pendingScore?.action === 'OBSERVE'
+                            ? 'text-amber-700'
+                            : 'text-slate-900'
                       }`}
                     >
                       {pendingScore ? pendingScore.action : 'IDLE'}
@@ -1687,7 +1873,11 @@ export default function App() {
                             </td>
                             <td
                               className={`px-3 py-2 font-semibold ${
-                                row.action === 'TRADE' ? 'text-emerald-700' : 'text-slate-500'
+                                row.action === 'TRADE'
+                                  ? 'text-emerald-700'
+                                  : row.action === 'OBSERVE'
+                                    ? 'text-amber-700'
+                                    : 'text-slate-500'
                               }`}
                             >
                               {row.action}
@@ -1781,9 +1971,24 @@ export default function App() {
 
                   {/* Aggregate Model Comparison */}
                   <div className="bg-white border border-slate-200 rounded-lg p-5">
-                    <h2 className="text-base font-semibold text-slate-900 mb-3">
-                      Out-of-Sample Walk-Forward Model Comparison ({wfSummary.nFolds} folds · {wfSummary.totalTestSamples} ticks)
-                    </h2>
+                    <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+                      <div>
+                        <h2 className="text-base font-semibold text-slate-900">
+                          Out-of-Sample Walk-Forward Model Comparison ({wfSummary.nFolds} folds · {wfSummary.totalTestSamples} ticks)
+                        </h2>
+                        <p className="text-xs font-mono text-slate-500 mt-0.5">
+                          OOS Empirical Base Rate: {(wfSummary.empiricalBaseRate * 100).toFixed(2)}% ({wfSummary.oosBaseHitStats.nWins}/{wfSummary.oosBaseHitStats.nTrials}) · Break-Even: {(wfSummary.breakEvenRate * 100).toFixed(2)}%
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleExportWalkForwardJson}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Results JSON
+                      </button>
+                    </div>
 
                     <div className="overflow-x-auto">
                       <table className="w-full text-xs">
@@ -1791,17 +1996,20 @@ export default function App() {
                           <tr>
                             <th className="text-left font-medium px-4 py-2.5">Model / Baseline</th>
                             <th className="text-right font-medium px-3 py-2.5">Log-Loss</th>
-                            <th className="text-right font-medium px-3 py-2.5">Brier Score</th>
+                            <th className="text-right font-medium px-3 py-2.5">Brier</th>
                             <th className="text-right font-medium px-3 py-2.5">ECE</th>
-                            <th className="text-right font-medium px-3 py-2.5">Gated Trades</th>
-                            <th className="text-right font-medium px-3 py-2.5">Hit Rate</th>
+                            <th className="text-right font-medium px-3 py-2.5">Wins / Trades</th>
+                            <th className="text-right font-medium px-3 py-2.5">Hit Rate (95% Wilson CI)</th>
+                            <th className="text-right font-medium px-3 py-2.5">p vs Base</th>
+                            <th className="text-right font-medium px-3 py-2.5">p vs BE</th>
                             <th className="text-right font-medium px-3 py-2.5">Realized P&amp;L</th>
                             <th className="text-right font-medium px-4 py-2.5">ROI / Trade</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-200 font-mono tabular-nums">
                           {[
-                            { name: 'ManualMLP (Backprop)', rep: wfSummary.mlpReport },
+                            { name: 'ManualMLP (Gated)', rep: wfSummary.mlpReport },
+                            { name: 'ManualMLP (Pre-Gate Signals)', rep: wfSummary.rawMlpReport },
                             { name: 'Lag-1 Markov Transition', rep: wfSummary.markovReport },
                             { name: 'Empirical Base Rate', rep: wfSummary.baseRateReport },
                           ].map((row) => (
@@ -1812,9 +2020,19 @@ export default function App() {
                               </td>
                               <td className="px-3 py-3 text-right">{row.rep.brierScore.toFixed(5)}</td>
                               <td className="px-3 py-3 text-right">{(row.rep.ece * 100).toFixed(2)}%</td>
-                              <td className="px-3 py-3 text-right">{row.rep.nTrades}</td>
                               <td className="px-3 py-3 text-right">
-                                {row.rep.nTrades > 0 ? `${(row.rep.hitRate * 100).toFixed(2)}%` : '—'}
+                                {row.rep.nWins}/{row.rep.nTrades}
+                              </td>
+                              <td className="px-3 py-3 text-right">
+                                {row.rep.nTrades > 0
+                                  ? `${(row.rep.hitRate * 100).toFixed(2)}% [${(row.rep.hitRateCiLow * 100).toFixed(1)}%, ${(row.rep.hitRateCiHigh * 100).toFixed(1)}%]`
+                                  : '—'}
+                              </td>
+                              <td className="px-3 py-3 text-right">
+                                {row.rep.nTrades > 0 ? row.rep.pValueVsBase.toFixed(4) : '—'}
+                              </td>
+                              <td className="px-3 py-3 text-right">
+                                {row.rep.nTrades > 0 ? row.rep.pValueVsBreakeven.toFixed(4) : '—'}
                               </td>
                               <td
                                 className={`px-3 py-3 text-right font-semibold ${
@@ -1834,50 +2052,272 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* Phase 4: 10-Class DigitSoftmaxMLP & Head-to-Head Comparison */}
+                  {digitSoftmaxSummary && (
+                    <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-5">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div>
+                          <h3 className="text-base font-semibold text-slate-900">
+                            10-Class DigitSoftmaxMLP &amp; Head-to-Head Marginalized Comparison
+                          </h3>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            Causal one-hot last-{lookback} digits ({10 * lookback} dims) predicting 0–9 softmax distribution, compared vs 10x10 Markov &amp; Uniform (ln 10 = {digitSoftmaxSummary.uniformMulticlass.uniformLogLossRef.toFixed(5)}), then marginalized to {side} on the exact same {digitSoftmaxSummary.nFolds} folds.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleExportDigitSoftmaxCheckpoint}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Save DigitSoftmaxMLP JSON
+                        </button>
+                      </div>
+
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs">
+                          <thead className="bg-slate-50 border-y border-slate-200 text-slate-600">
+                            <tr>
+                              <th className="text-left font-medium px-4 py-2">10-Class Model</th>
+                              <th className="text-right font-medium px-3 py-2">OOS Log-Loss</th>
+                              <th className="text-right font-medium px-3 py-2">Top-1 Acc (vs 10%)</th>
+                              <th className="text-right font-medium px-3 py-2">95% Wilson CI</th>
+                              <th className="text-right font-medium px-3 py-2">p vs 10%</th>
+                              <th className="text-right font-medium px-3 py-2">OvR ECE</th>
+                              <th className="text-right font-medium px-4 py-2">Top-Class ECE</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 font-mono tabular-nums">
+                            {[
+                              digitSoftmaxSummary.softmaxMulticlass,
+                              digitSoftmaxSummary.markov10Multiclass,
+                              digitSoftmaxSummary.uniformMulticlass,
+                            ].map((rep) => (
+                              <tr key={rep.modelName}>
+                                <td className="px-4 py-2.5 font-sans font-medium text-slate-900">{rep.modelName}</td>
+                                <td className="px-3 py-2.5 text-right font-semibold text-slate-900">
+                                  {rep.logLoss.toFixed(5)}
+                                </td>
+                                <td className="px-3 py-2.5 text-right">
+                                  {rep.top1Correct}/{rep.nSamples} ({(rep.top1Accuracy * 100).toFixed(2)}%)
+                                </td>
+                                <td className="px-3 py-2.5 text-right">
+                                  [{(rep.top1Stats.ciLow * 100).toFixed(2)}%, {(rep.top1Stats.ciHigh * 100).toFixed(2)}%]
+                                </td>
+                                <td className="px-3 py-2.5 text-right">
+                                  {rep.top1Stats.pValueVsBase.toFixed(4)}
+                                </td>
+                                <td className="px-3 py-2.5 text-right">{(rep.ovrEce * 100).toFixed(3)}%</td>
+                                <td className="px-4 py-2.5 text-right">{(rep.topClassEce * 100).toFixed(3)}%</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      <div className="pt-2 border-t border-slate-200 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-slate-800">
+                            Marginalized Binary Head-to-Head on Same Folds &amp; Baseline Gate ({side})
+                          </span>
+                          <div className="flex flex-wrap gap-3 font-mono">
+                            <span
+                              className={
+                                digitSoftmaxSummary.binaryMlpGate.passed
+                                  ? 'text-emerald-700 font-semibold'
+                                  : 'text-amber-700 font-semibold'
+                              }
+                            >
+                              Binary ManualMLP: {digitSoftmaxSummary.binaryMlpGate.passed ? 'PASSED' : 'FAILED'} (
+                              {digitSoftmaxSummary.binaryMlpGate.foldsBeatingBothLogLoss}/
+                              {digitSoftmaxSummary.binaryMlpGate.totalFolds} folds)
+                            </span>
+                            <span
+                              className={
+                                digitSoftmaxSummary.softmaxMarginalizedGate.passed
+                                  ? 'text-emerald-700 font-semibold'
+                                  : 'text-amber-700 font-semibold'
+                              }
+                            >
+                              DigitSoftmaxMLP (Marg):{' '}
+                              {digitSoftmaxSummary.softmaxMarginalizedGate.passed ? 'PASSED' : 'FAILED'} (
+                              {digitSoftmaxSummary.softmaxMarginalizedGate.foldsBeatingBothLogLoss}/
+                              {digitSoftmaxSummary.softmaxMarginalizedGate.totalFolds} folds)
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-xs">
+                            <thead className="bg-slate-50 border-y border-slate-200 text-slate-600">
+                              <tr>
+                                <th className="text-left font-medium px-4 py-2">Marginalized / Binary Model</th>
+                                <th className="text-right font-medium px-3 py-2">Log-Loss</th>
+                                <th className="text-right font-medium px-3 py-2">Brier</th>
+                                <th className="text-right font-medium px-3 py-2">ECE</th>
+                                <th className="text-right font-medium px-3 py-2">Wins / Signals</th>
+                                <th className="text-right font-medium px-3 py-2">Hit Rate (95% CI)</th>
+                                <th className="text-right font-medium px-4 py-2">p vs Base</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-200 font-mono tabular-nums">
+                              {[
+                                { name: 'ManualMLP (Binary Raw)', rep: digitSoftmaxSummary.rawBinaryMlpReport },
+                                {
+                                  name: 'DigitSoftmaxMLP (Marginalized Raw)',
+                                  rep: digitSoftmaxSummary.rawSoftmaxMarginalizedReport,
+                                },
+                                { name: 'Lag-1 Markov (Binary)', rep: digitSoftmaxSummary.markovBinaryReport },
+                                {
+                                  name: '10x10 Markov (Marginalized)',
+                                  rep: digitSoftmaxSummary.markov10MarginalizedReport,
+                                },
+                                { name: 'Empirical Base Rate', rep: digitSoftmaxSummary.baseRateReport },
+                              ].map((row) => (
+                                <tr key={row.name}>
+                                  <td className="px-4 py-2 font-sans font-medium text-slate-900">{row.name}</td>
+                                  <td className="px-3 py-2 text-right font-semibold text-slate-900">
+                                    {row.rep.logLoss.toFixed(5)}
+                                  </td>
+                                  <td className="px-3 py-2 text-right">{row.rep.brierScore.toFixed(5)}</td>
+                                  <td className="px-3 py-2 text-right">{(row.rep.ece * 100).toFixed(2)}%</td>
+                                  <td className="px-3 py-2 text-right">
+                                    {row.rep.nWins}/{row.rep.nTrades}
+                                  </td>
+                                  <td className="px-3 py-2 text-right">
+                                    {row.rep.nTrades > 0
+                                      ? `${(row.rep.hitRate * 100).toFixed(2)}% [${(row.rep.hitRateCiLow * 100).toFixed(1)}%, ${(row.rep.hitRateCiHigh * 100).toFixed(1)}%]`
+                                      : '—'}
+                                  </td>
+                                  <td className="px-4 py-2 text-right">
+                                    {row.rep.nTrades > 0 ? row.rep.pValueVsBase.toFixed(4) : '—'}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Per-Symbol Statistical Data Diagnostics */}
+                  <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-semibold text-slate-900">
+                          Per-Symbol Data Diagnostics ({wfSummary.diagnostics.symbol} · n={wfSummary.diagnostics.nTicks} ticks)
+                        </h3>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Pearson uniformity test vs 10% discrete uniform, lag 1–5 autocorrelation + Ljung-Box Q(5), and 10x10 digit transition independence chi-square.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-4 text-xs border-t border-slate-200 pt-3 font-mono tabular-nums">
+                      <div>
+                        <div className="text-slate-500 font-sans">Uniformity Chi2 (df={wfSummary.diagnostics.uniformDf})</div>
+                        <div className="font-semibold text-slate-900 mt-1">
+                          chi2={wfSummary.diagnostics.uniformChi2.toFixed(3)} · p={wfSummary.diagnostics.uniformPValue.toFixed(4)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500 font-sans">Return Ljung-Box Q(5)</div>
+                        <div className="font-semibold text-slate-900 mt-1">
+                          Q={wfSummary.diagnostics.returnLjungBoxQ.toFixed(3)} · p={wfSummary.diagnostics.returnLjungBoxPValue.toFixed(4)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500 font-sans">Digit Ljung-Box Q(5)</div>
+                        <div className="font-semibold text-slate-900 mt-1">
+                          Q={wfSummary.diagnostics.digitLjungBoxQ.toFixed(3)} · p={wfSummary.diagnostics.digitLjungBoxPValue.toFixed(4)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500 font-sans">10x10 Transition Chi2 (df={wfSummary.diagnostics.transitionDf})</div>
+                        <div className="font-semibold text-slate-900 mt-1">
+                          chi2={wfSummary.diagnostics.transitionChi2.toFixed(3)} · p={wfSummary.diagnostics.transitionPValue.toFixed(4)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs font-mono tabular-nums">
+                      <div className="bg-slate-50 border border-slate-200 rounded p-3">
+                        <div className="font-sans font-medium text-slate-700 mb-1.5">Digit Counts (0–9)</div>
+                        <div className="grid grid-cols-5 gap-2">
+                          {wfSummary.diagnostics.digitCounts.map((cnt, d) => (
+                            <div key={d} className="flex justify-between bg-white border border-slate-200 rounded px-2 py-1">
+                              <span className="text-slate-500">{d}:</span>
+                              <span className="font-semibold text-slate-900">{cnt}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="bg-slate-50 border border-slate-200 rounded p-3 space-y-2">
+                        <div>
+                          <span className="font-sans font-medium text-slate-700">Return Autocorr (lags 1–5): </span>
+                          <span className="text-slate-900">
+                            {wfSummary.diagnostics.returnAutocorrLags.map((v, i) => `L${i + 1}:${v >= 0 ? '+' : ''}${v.toFixed(4)}`).join(' · ')}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="font-sans font-medium text-slate-700">Digit Autocorr (lags 1–5): </span>
+                          <span className="text-slate-900">
+                            {wfSummary.diagnostics.digitAutocorrLags.map((v, i) => `L${i + 1}:${v >= 0 ? '+' : ''}${v.toFixed(4)}`).join(' · ')}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                     <div className="bg-white border border-slate-200 rounded-lg p-5">
                       <WalkForwardChart folds={wfSummary.folds} />
                     </div>
 
-                    <div className="bg-white border border-slate-200 rounded-lg p-5">
+                    <div className="bg-white border border-slate-200 rounded-lg p-5 overflow-x-auto">
                       <h3 className="text-sm font-semibold text-slate-900 mb-1">
                         Descriptive Edge Sensitivity (Non-Tuning Diagnostic)
                       </h3>
                       <p className="text-xs text-slate-500 mb-3">
-                        Inspects trade count (nTrades) across edge thresholds; never used for parameter selection or bypassing the baseline gate.
+                        Inspects trade count, Wilson 95% CI, and exact two-sided binomial p-values across edge thresholds; never used for parameter selection or bypassing the baseline gate.
                       </p>
                       <table className="w-full text-xs">
                         <thead className="bg-slate-50 border-y border-slate-200 text-slate-600">
                           <tr>
-                            <th className="text-left font-medium px-3 py-2">Min Edge</th>
-                            <th className="text-right font-medium px-3 py-2">nTrades</th>
-                            <th className="text-right font-medium px-3 py-2">Trade %</th>
-                            <th className="text-right font-medium px-3 py-2">Hit Rate</th>
-                            <th className="text-right font-medium px-3 py-2">P&amp;L</th>
-                            <th className="text-right font-medium px-3 py-2">ROI</th>
+                            <th className="text-left font-medium px-2.5 py-2">Min Edge</th>
+                            <th className="text-right font-medium px-2.5 py-2">Wins/Trades</th>
+                            <th className="text-right font-medium px-2.5 py-2">Hit Rate (95% CI)</th>
+                            <th className="text-right font-medium px-2.5 py-2">p vs Base</th>
+                            <th className="text-right font-medium px-2.5 py-2">p vs BE</th>
+                            <th className="text-right font-medium px-2.5 py-2">P&amp;L</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
                           {wfSummary.thresholdSweep.map((r) => (
                             <tr key={r.minEdge}>
-                              <td className="px-3 py-2 text-slate-900">+{(r.minEdge * 100).toFixed(1)}%</td>
-                              <td className="px-3 py-2 text-right font-semibold">{r.nTrades}</td>
-                              <td className="px-3 py-2 text-right text-slate-600">
-                                {(r.tradeRate * 100).toFixed(1)}%
+                              <td className="px-2.5 py-2 text-slate-900">+{(r.minEdge * 100).toFixed(1)}%</td>
+                              <td className="px-2.5 py-2 text-right font-semibold">
+                                {r.nWins}/{r.nTrades}
                               </td>
-                              <td className="px-3 py-2 text-right">
-                                {r.nTrades > 0 ? `${(r.hitRate * 100).toFixed(1)}%` : '—'}
+                              <td className="px-2.5 py-2 text-right">
+                                {r.nTrades > 0
+                                  ? `${(r.hitRate * 100).toFixed(1)}% [${(r.hitRateCiLow * 100).toFixed(1)}%, ${(r.hitRateCiHigh * 100).toFixed(1)}%]`
+                                  : '—'}
+                              </td>
+                              <td className="px-2.5 py-2 text-right">
+                                {r.nTrades > 0 ? r.pValueVsBase.toFixed(4) : '—'}
+                              </td>
+                              <td className="px-2.5 py-2 text-right">
+                                {r.nTrades > 0 ? r.pValueVsBreakeven.toFixed(4) : '—'}
                               </td>
                               <td
-                                className={`px-3 py-2 text-right ${
+                                className={`px-2.5 py-2 text-right ${
                                   r.realizedPnl >= 0 ? 'text-emerald-700' : 'text-rose-700'
                                 }`}
                               >
                                 {r.realizedPnl >= 0 ? '+' : ''}
                                 {r.realizedPnl.toFixed(2)}
-                              </td>
-                              <td className="px-3 py-2 text-right">
-                                {r.nTrades > 0 ? `${(r.roi * 100).toFixed(2)}%` : '—'}
                               </td>
                             </tr>
                           ))}

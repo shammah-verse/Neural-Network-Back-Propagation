@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_UP
 from enum import Enum
 from typing import Optional
 
@@ -106,7 +107,7 @@ class ProposalQuote:
 
 @dataclass(frozen=True)
 class SignalDecision:
-    action: str  # "TRADE" or "HOLD"
+    action: str  # "TRADE", "OBSERVE", or "HOLD"
     hold_reason: HoldReason
     predicted_prob: float
     break_even_p: float
@@ -118,10 +119,21 @@ class SignalDecision:
     reason: str
 
 
-def extract_last_digit(price: float, pip_size: int) -> int:
-    """Extract the exact last decimal digit using the instrument's pip_size."""
-    scaled = int(round(price * (10 ** pip_size)))
-    return abs(scaled) % 10
+def format_quote_fixed(price: float | int | str | Decimal, pip_size: int) -> str:
+    """Format a quote as a fixed-decimal string at the verified pip_size using Decimal ROUND_HALF_UP."""
+    if not isinstance(pip_size, int) or isinstance(pip_size, bool) or pip_size < 0 or pip_size > 8:
+        raise ValueError(f"pip_size must be an integer in [0, 8], got {pip_size}")
+    d = price if isinstance(price, Decimal) else Decimal(str(price))
+    if not d.is_finite():
+        raise ValueError(f"price must be finite, got {price}")
+    quant = Decimal("1") if pip_size == 0 else Decimal(f"1e-{pip_size}")
+    return f"{d.quantize(quant, rounding=ROUND_HALF_UP):f}"
+
+
+def extract_last_digit(price: float | int | str | Decimal, pip_size: int) -> int:
+    """Extract the exact last decimal digit from the fixed-decimal string at verified pip_size."""
+    fixed = format_quote_fixed(price, pip_size)
+    return int(fixed[-1])
 
 
 def normalize_ticks(
@@ -237,6 +249,7 @@ def decide_signal(
     safety_buffer: float = 0.0,
     killed: bool = False,
     recommended_stake: float = 1.0,
+    rollout_stage: RolloutStage = RolloutStage.STAGE_3_MICRO_PILOT,
 ) -> SignalDecision:
     """
     Gate signal strictly on:
@@ -245,6 +258,7 @@ def decide_signal(
       3. Quote freshness / latency within max_quote_age_sec
       4. p > be + min_edge + safety_buffer
       5. EV > min_ev
+      6. Rollout stage: only STAGE_3_MICRO_PILOT emits TRADE; earlier stages emit OBSERVE
     """
     be = break_even_prob(payout)
     b = payout - 1.0
@@ -320,6 +334,20 @@ def decide_signal(
             required_prob=req_p,
             recommended_stake=0.0,
             reason=f"EV={ev:+.4f} <= min_ev {min_ev:.4f}",
+        )
+
+    if rollout_stage != RolloutStage.STAGE_3_MICRO_PILOT:
+        return SignalDecision(
+            action="OBSERVE",
+            hold_reason=HoldReason.NONE,
+            predicted_prob=prob,
+            break_even_p=be,
+            net_multiple_b=b,
+            edge=edge,
+            expected_value=ev,
+            required_prob=req_p,
+            recommended_stake=0.0,
+            reason=f"{rollout_stage.value} OBSERVE (would-have-traded): p={prob:.4f} > {req_p:.4f}, EV={ev:+.4f}",
         )
 
     return SignalDecision(
