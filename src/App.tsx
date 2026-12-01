@@ -1,15 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Play, RefreshCw, Square, Wifi, WifiOff } from 'lucide-react';
+import { Download, Play, RefreshCw, RotateCcw, ShieldAlert, Square, Wifi, WifiOff } from 'lucide-react';
 import {
   ContractFamily,
   ContractSide,
   ContractSpec,
   DEFAULT_PIP_SIZES,
+  HoldReason,
+  LiveSizingMode,
   ProposalQuote,
+  RolloutStage,
   SYMBOL_OPTIONS,
   TickRecord,
   VALID_SIDES_BY_FAMILY,
   breakEvenProb,
+  computePositionStake,
   decideSignal,
   resolveContractOutcome,
 } from './quant/contracts';
@@ -26,6 +30,7 @@ import {
   binaryLogLoss,
 } from './quant/model';
 import {
+  BaselineGateResult,
   WalkForwardSummary,
   chronologicalSplit,
   runWalkForward,
@@ -50,7 +55,11 @@ interface LiveAuditRow {
   epochT1: number;
   quoteT1: number;
   digitT1: number;
+  rolloutStage: RolloutStage;
+  sessionStatus: string;
   action: 'TRADE' | 'HOLD';
+  holdReason: HoldReason;
+  stake: number;
   pMlp: number;
   pMarkov: number;
   pBase: number;
@@ -67,6 +76,8 @@ interface LiveAuditRow {
 interface PendingScore {
   tick: TickRecord;
   action: 'TRADE' | 'HOLD';
+  holdReason: HoldReason;
+  stake: number;
   pMlp: number;
   pMarkov: number;
   pBase: number;
@@ -98,12 +109,22 @@ export default function App() {
   const [side, setSide] = useState<ContractSide>(ContractSide.OVER);
   const [barrier, setBarrier] = useState<number>(4);
   const [targetDigit, setTargetDigit] = useState<number>(5);
-  const [lookback, setLookback] = useState<number>(15);
+  const [lookback, setLookback] = useState<number>(12);
   const [minEdge, setMinEdge] = useState<number>(0.01);
-  const [safetyBuffer, setSafetyBuffer] = useState<number>(0.005);
   const [minEv, setMinEv] = useState<number>(0.0);
+  const [maxQuoteAgeSec, setMaxQuoteAgeSec] = useState<number>(5.0);
   const [retrainEvery, setRetrainEvery] = useState<number>(200);
   const [appId, setAppId] = useState<string>('1089');
+
+  // Conservative Sizing, Rollout Stage & Kill-Switch Controls
+  const [rolloutStage, setRolloutStage] = useState<RolloutStage>('STAGE_2_LIVE_OBSERVE');
+  const [sizingMode, setSizingMode] = useState<LiveSizingMode>('flat_unit');
+  const [baseStake, setBaseStake] = useState<number>(1.0);
+  const [kellyFraction, setKellyFraction] = useState<number>(0.25);
+  const [maxStakeFraction, setMaxStakeFraction] = useState<number>(0.02);
+  const [maxDailyLoss, setMaxDailyLoss] = useState<number>(5.0);
+  const [maxConsecLosses, setMaxConsecLosses] = useState<number>(4);
+  const [maxLogLossDeg, setMaxLogLossDeg] = useState<number>(0.03);
 
   const pipSize = DEFAULT_PIP_SIZES[symbol] ?? 2;
 
@@ -127,23 +148,39 @@ export default function App() {
   const [wfRunning, setWfRunning] = useState(false);
   const [wfError, setWfError] = useState<string | null>(null);
 
-  // Live streaming state
+  // Live streaming & Kill-switch state
   const [streamStatus, setStreamStatus] = useState<'idle' | 'connecting' | 'streaming' | 'error'>('idle');
   const [streamError, setStreamError] = useState<string | null>(null);
   const [auditRows, setAuditRows] = useState<LiveAuditRow[]>([]);
   const [pendingScore, setPendingScore] = useState<PendingScore | null>(null);
+  const [killed, setKilled] = useState<boolean>(false);
+  const [killReason, setKillReason] = useState<string>('');
 
   // Refs for closed-loop live scoring
   const ticksRef = useRef<TickRecord[]>([]);
   const mlpRef = useRef<ManualMLP | null>(null);
   const markovRef = useRef<Lag1MarkovBaseline | null>(null);
   const baseRef = useRef<EmpiricalBaseRateBaseline | null>(null);
+  const gateRef = useRef<BaselineGateResult | null>(null);
   const pendingRef = useRef<PendingScore | null>(null);
   const proposalRef = useRef<ProposalQuote | null>(null);
   const cumPnlRef = useRef<number>(0);
+  const bankrollRef = useRef<number>(100.0);
+  const consecLossesRef = useRef<number>(0);
+  const killedRef = useRef<boolean>(false);
+  const resolvedYRef = useRef<number[]>([]);
+  const resolvedMlpPRef = useRef<number[]>([]);
+  const resolvedBasePRef = useRef<number[]>([]);
   const ticksSinceRetrainRef = useRef<number>(0);
   const stopStreamRef = useRef<(() => void) | null>(null);
-  const simGenRef = useRef<SimulatedTickGenerator | null>(null);
+
+  const sessionStatus = useMemo(() => {
+    if (killed) return 'KILLED';
+    if (!wfSummary?.baselineGate.passed) return 'OBSERVE_ONLY';
+    if (rolloutStage === 'STAGE_3_MICRO_PILOT') return 'MICRO_PILOT_ACTIVE';
+    if (rolloutStage === 'STAGE_2_LIVE_OBSERVE') return 'LIVE_OBSERVE_ACTIVE';
+    return 'RESEARCH_STAGE_1';
+  }, [killed, rolloutStage, wfSummary]);
 
   const handleFamilyChange = (nextFam: ContractFamily) => {
     setFamily(nextFam);
@@ -158,22 +195,28 @@ export default function App() {
     setStreamStatus('idle');
   }, []);
 
-  const fitLiveModels = useCallback(
-    (tickBuffer: TickRecord[], currentSpec: ContractSpec) => {
-      if (tickBuffer.length < currentSpec.lookback + 60) return;
-      const ds = buildDataset(tickBuffer, currentSpec);
-      const split = chronologicalSplit(ds.X, ds.y, ds.tickIndices, 0.7, 0.295);
-      const mlp = new ManualMLP(ds.X[0].length, [24, 12], 'tanh', 2e-3, 1.5e-3, 'adam', 42);
-      mlp.fit(split.train.X, split.train.y, split.val.X, split.val.y, 45, 64, 7);
-      const base = new EmpiricalBaseRateBaseline().fit(split.train.y);
-      const markov = new Lag1MarkovBaseline(currentSpec).fit(tickBuffer, split.train.idx, split.train.y);
-      mlpRef.current = mlp;
-      baseRef.current = base;
-      markovRef.current = markov;
-      ticksSinceRetrainRef.current = 0;
-    },
-    []
-  );
+  const resetKillSwitch = () => {
+    killedRef.current = false;
+    consecLossesRef.current = 0;
+    cumPnlRef.current = 0;
+    bankrollRef.current = 100.0;
+    setKilled(false);
+    setKillReason('');
+  };
+
+  const fitLiveModels = useCallback((tickBuffer: TickRecord[], currentSpec: ContractSpec) => {
+    if (tickBuffer.length < currentSpec.lookback + 60) return;
+    const ds = buildDataset(tickBuffer, currentSpec);
+    const split = chronologicalSplit(ds.X, ds.y, ds.tickIndices, 0.7, 0.295);
+    const mlp = new ManualMLP(ds.X[0].length, [24, 12], 'tanh', 2e-3, 1.5e-3, 'adam', 42);
+    mlp.fit(split.train.X, split.train.y, split.val.X, split.val.y, 45, 64, 7);
+    const base = new EmpiricalBaseRateBaseline().fit(split.train.y);
+    const markov = new Lag1MarkovBaseline(currentSpec).fit(tickBuffer, split.train.idx, split.train.y);
+    mlpRef.current = mlp;
+    baseRef.current = base;
+    markovRef.current = markov;
+    ticksSinceRetrainRef.current = 0;
+  }, []);
 
   const processIncomingTick = useCallback(
     (tk: TickRecord, activeProposal: ProposalQuote, currentSpec: ContractSpec) => {
@@ -185,19 +228,66 @@ export default function App() {
       const pend = pendingRef.current;
       if (pend) {
         const outcome = resolveContractOutcome(pend.tick, tk, currentSpec);
-        const tradePnl =
-          pend.action === 'TRADE' ? (outcome === 1 ? pend.payout - 1.0 : -1.0) : 0.0;
-        cumPnlRef.current += tradePnl;
+        let tradePnl = 0.0;
+        if (pend.action === 'TRADE') {
+          tradePnl = outcome === 1 ? pend.stake * (pend.payout - 1.0) : -pend.stake;
+          cumPnlRef.current += tradePnl;
+          bankrollRef.current = Math.max(0, bankrollRef.current + tradePnl);
+          consecLossesRef.current = outcome === 1 ? 0 : consecLossesRef.current + 1;
+        }
+
+        resolvedYRef.current.push(outcome);
+        resolvedMlpPRef.current.push(pend.pMlp);
+        resolvedBasePRef.current.push(pend.pBase);
+
+        // Evaluate automatic Kill-Switch guardrails
+        if (!killedRef.current) {
+          if (cumPnlRef.current <= -Math.abs(maxDailyLoss)) {
+            killedRef.current = true;
+            const r = `Daily loss limit breached (${cumPnlRef.current.toFixed(2)} <= -${Math.abs(maxDailyLoss).toFixed(2)})`;
+            setKilled(true);
+            setKillReason(r);
+          } else if (consecLossesRef.current >= maxConsecLosses) {
+            killedRef.current = true;
+            const r = `Consecutive losses breached (${consecLossesRef.current} >= ${maxConsecLosses})`;
+            setKilled(true);
+            setKillReason(r);
+          } else if (resolvedYRef.current.length >= 20) {
+            const ys = resolvedYRef.current.slice(-20);
+            const pm = resolvedMlpPRef.current.slice(-20);
+            const pb = resolvedBasePRef.current.slice(-20);
+            const llM = binaryLogLoss(ys, pm);
+            const llB = binaryLogLoss(ys, pb);
+            if (llM - llB > maxLogLossDeg) {
+              killedRef.current = true;
+              const r = `Rolling log-loss degraded (+${(llM - llB).toFixed(4)} > ${maxLogLossDeg.toFixed(4)})`;
+              setKilled(true);
+              setKillReason(r);
+            }
+          }
+        }
+
+        const currStatus = killedRef.current
+          ? 'KILLED'
+          : !gateRef.current?.passed
+            ? 'OBSERVE_ONLY'
+            : rolloutStage === 'STAGE_3_MICRO_PILOT'
+              ? 'MICRO_PILOT_ACTIVE'
+              : 'LIVE_OBSERVE_ACTIVE';
 
         const row: LiveAuditRow = {
-          id: Date.now() + Math.floor(Math.random() * 1000),
+          id: Date.now() + Math.floor(Math.random() * 10000),
           epochT: pend.tick.epoch,
           quoteT: pend.tick.quote,
           digitT: pend.tick.lastDigit,
           epochT1: tk.epoch,
           quoteT1: tk.quote,
           digitT1: tk.lastDigit,
+          rolloutStage,
+          sessionStatus: currStatus,
           action: pend.action,
+          holdReason: pend.holdReason,
+          stake: pend.stake,
           pMlp: pend.pMlp,
           pMarkov: pend.pMarkov,
           pBase: pend.pBase,
@@ -226,11 +316,40 @@ export default function App() {
         const pMlp = mlpRef.current.predictProba([features])[0];
         const pMarkov = markovRef.current.predictProba(nextBuffer, [tIdx])[0];
         const pBase = baseRef.current.predictProba(1)[0];
-        const sig = decideSignal(pMlp, activeProposal.payout, minEdge, safetyBuffer, minEv);
+
+        const gatePassed = Boolean(gateRef.current?.passed);
+        const quoteAgeSec = activeProposal.isSimulated
+          ? 0
+          : Math.max(0, Math.floor(Date.now() / 1000) - activeProposal.timestamp);
+
+        const recStake = computePositionStake(
+          pMlp,
+          activeProposal.payout,
+          bankrollRef.current,
+          baseStake,
+          sizingMode,
+          kellyFraction,
+          maxStakeFraction
+        );
+
+        const sig = decideSignal({
+          prob: pMlp,
+          payout: activeProposal.payout,
+          minEdge,
+          minEv,
+          gatePassed,
+          quoteAgeSec,
+          maxQuoteAgeSec,
+          safetyBuffer: 0.0,
+          killed: killedRef.current,
+          recommendedStake: recStake,
+        });
 
         const nextPend: PendingScore = {
           tick: tk,
           action: sig.action,
+          holdReason: sig.holdReason,
+          stake: sig.action === 'TRADE' ? sig.recommendedStake : 0,
           pMlp,
           pMarkov,
           pBase,
@@ -243,14 +362,33 @@ export default function App() {
         setPendingScore(nextPend);
       }
     },
-    [fitLiveModels, minEdge, minEv, retrainEvery, safetyBuffer]
+    [
+      baseStake,
+      fitLiveModels,
+      kellyFraction,
+      maxConsecLosses,
+      maxDailyLoss,
+      maxLogLossDeg,
+      maxQuoteAgeSec,
+      maxStakeFraction,
+      minEdge,
+      minEv,
+      retrainEvery,
+      rolloutStage,
+      sizingMode,
+    ]
   );
 
-  // Execute Walk-Forward Validation
+  // Execute Walk-Forward Validation & Baseline Gatekeeper
   const handleRunWalkForward = useCallback(async () => {
     stopStream();
     setWfRunning(true);
     setWfError(null);
+    resetKillSwitch();
+    resolvedYRef.current = [];
+    resolvedMlpPRef.current = [];
+    resolvedBasePRef.current = [];
+
     try {
       let histTicks: TickRecord[];
       let activeProp: ProposalQuote;
@@ -264,7 +402,6 @@ export default function App() {
       } else {
         const autocorr = simRegime === 'weak_markov' ? 0.18 : 0.0;
         const gen = new SimulatedTickGenerator(pipSize, 42, 1000.0, autocorr);
-        simGenRef.current = gen;
         histTicks = gen.generateHistory(1200);
         activeProp = gen.getSimulatedProposal(spec, 1.0);
       }
@@ -276,36 +413,30 @@ export default function App() {
       setAuditRows([]);
       pendingRef.current = null;
       setPendingScore(null);
-      cumPnlRef.current = 0;
 
-      // Fit live scoring models on full history buffer so Live Engine is immediately ready
-      fitLiveModels(histTicks, { ...spec, pipSize: histTicks[0]?.pipSize ?? pipSize });
+      const resolvedSpec = { ...spec, pipSize: histTicks[0]?.pipSize ?? pipSize };
+      fitLiveModels(histTicks, resolvedSpec);
 
-      const summary = runWalkForward(
-        histTicks,
-        { ...spec, pipSize: histTicks[0]?.pipSize ?? pipSize },
-        activeProp.payout,
-        {
-          trainWindow: 500,
-          valWindow: 150,
-          testWindow: 150,
-          expanding: false,
-          activeMinEdge: minEdge,
-          safetyBuffer,
-          minEv,
-          hiddenDims: [24, 12],
-          seed: 42,
-        }
-      );
+      const summary = runWalkForward(histTicks, resolvedSpec, activeProp.payout, {
+        trainWindow: 500,
+        valWindow: 150,
+        testWindow: 150,
+        expanding: false,
+        activeMinEdge: minEdge,
+        safetyBuffer: 0.0,
+        minEv,
+        hiddenDims: [24, 12],
+        seed: 42,
+      });
+      gateRef.current = summary.baselineGate;
       setWfSummary(summary);
     } catch (err) {
       setWfError(err instanceof Error ? err.message : String(err));
     } finally {
       setWfRunning(false);
     }
-  }, [appId, feedMode, fitLiveModels, minEdge, minEv, pipSize, safetyBuffer, simRegime, spec, stopStream, symbol]);
+  }, [appId, feedMode, fitLiveModels, minEdge, minEv, pipSize, simRegime, spec, stopStream, symbol]);
 
-  // Initial load on first mount in explicit simulation mode
   useEffect(() => {
     handleRunWalkForward();
     return () => {
@@ -321,12 +452,14 @@ export default function App() {
     setAuditRows([]);
     pendingRef.current = null;
     setPendingScore(null);
-    cumPnlRef.current = 0;
+    resolvedYRef.current = [];
+    resolvedMlpPRef.current = [];
+    resolvedBasePRef.current = [];
+    resetKillSwitch();
 
     if (feedMode === 'simulate') {
       const autocorr = simRegime === 'weak_markov' ? 0.18 : 0.0;
       const gen = new SimulatedTickGenerator(pipSize, 101, 1000.0, autocorr);
-      simGenRef.current = gen;
       const hist = ticksRef.current.length >= 400 ? ticksRef.current : gen.generateHistory(1000);
       ticksRef.current = hist;
       setTicks(hist);
@@ -348,7 +481,6 @@ export default function App() {
       return;
     }
 
-    // Live Deriv WebSocket Mode (ZERO silent fallback)
     try {
       const client = new DerivWebSocketClient(appId);
       const { ticks: hist, pipSize: resolvedPip } = await client.fetchTicksHistory(symbol, 900);
@@ -394,7 +526,6 @@ export default function App() {
     }
   };
 
-  // Rolling calibration stats from live audit log
   const liveCalibration = useMemo(() => {
     if (auditRows.length === 0) return null;
     const ys = auditRows.map((r) => r.outcome);
@@ -414,7 +545,6 @@ export default function App() {
     };
   }, [auditRows]);
 
-  // Last-digit distribution over current buffer
   const digitHistogram = useMemo(() => {
     const counts = new Array(10).fill(0);
     for (const tk of ticks) counts[tk.lastDigit] += 1;
@@ -527,7 +657,7 @@ export default function App() {
         {/* Left Control Rail */}
         <aside className="w-full lg:w-72 shrink-0 bg-white border border-slate-200 rounded-lg p-5 space-y-5">
           <div>
-            <h2 className="text-sm font-semibold text-slate-900">Feed & Contract Setup</h2>
+            <h2 className="text-sm font-semibold text-slate-900">Feed, Contract & Guardrails</h2>
             <p className="text-xs text-slate-500 mt-0.5">
               Live WebSocket uses real Deriv quotes; simulation mode is always explicitly labeled.
             </p>
@@ -666,9 +796,9 @@ export default function App() {
                 <input
                   type="number"
                   min={5}
-                  max={40}
+                  max={30}
                   value={lookback}
-                  onChange={(e) => setLookback(Math.max(5, Math.min(40, Number(e.target.value) || 15)))}
+                  onChange={(e) => setLookback(Math.max(5, Math.min(30, Number(e.target.value) || 12)))}
                   className="mt-1 w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-md"
                 />
               </label>
@@ -685,29 +815,151 @@ export default function App() {
                 />
               </label>
               <label className="block">
-                <span className="text-xs font-medium text-slate-600">Safety Buffer</span>
+                <span className="text-xs font-medium text-slate-600">Min EV ($1)</span>
                 <input
                   type="number"
-                  step="0.002"
+                  step="0.005"
                   min={0}
-                  max={0.1}
-                  value={safetyBuffer}
-                  onChange={(e) => setSafetyBuffer(Math.max(0, Number(e.target.value) || 0))}
+                  max={0.5}
+                  value={minEv}
+                  onChange={(e) => setMinEv(Math.max(0, Number(e.target.value) || 0))}
                   className="mt-1 w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-md"
                 />
               </label>
               <label className="block">
-                <span className="text-xs font-medium text-slate-600">Retrain Ticks</span>
+                <span className="text-xs font-medium text-slate-600">Max Quote Age (s)</span>
                 <input
                   type="number"
-                  min={50}
-                  max={1000}
-                  step={50}
-                  value={retrainEvery}
-                  onChange={(e) => setRetrainEvery(Math.max(50, Number(e.target.value) || 200))}
+                  step="1"
+                  min={1}
+                  max={30}
+                  value={maxQuoteAgeSec}
+                  onChange={(e) => setMaxQuoteAgeSec(Math.max(1, Number(e.target.value) || 5))}
                   className="mt-1 w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-md"
                 />
               </label>
+            </div>
+
+            {/* Rollout Stage & Conservative Sizing */}
+            <div className="pt-3 border-t border-slate-200 space-y-3">
+              <label className="block">
+                <span className="text-xs font-medium text-slate-600">Rollout Stage</span>
+                <select
+                  value={rolloutStage}
+                  onChange={(e) => setRolloutStage(e.target.value as RolloutStage)}
+                  className="mt-1 w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                >
+                  <option value="STAGE_1_WALKFORWARD">Stage 1 · Walk-Forward</option>
+                  <option value="STAGE_2_LIVE_OBSERVE">Stage 2 · Live Observe</option>
+                  <option value="STAGE_3_MICRO_PILOT">Stage 3 · Micro Pilot</option>
+                </select>
+              </label>
+
+              <div>
+                <span className="block text-xs font-medium text-slate-600 mb-1">Live/Paper Sizing</span>
+                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-md">
+                  <button
+                    type="button"
+                    onClick={() => setSizingMode('flat_unit')}
+                    className={`py-1 px-2 text-xs font-medium rounded transition-colors ${
+                      sizingMode === 'flat_unit' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                    }`}
+                  >
+                    flat_unit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSizingMode('fractional_kelly')}
+                    className={`py-1 px-2 text-xs font-medium rounded transition-colors ${
+                      sizingMode === 'fractional_kelly' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                    }`}
+                  >
+                    frac_kelly
+                  </button>
+                </div>
+              </div>
+
+              {sizingMode === 'flat_unit' ? (
+                <label className="block">
+                  <span className="text-xs font-medium text-slate-600">Fixed Unit Stake ($)</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={0.35}
+                    max={25}
+                    value={baseStake}
+                    onChange={(e) => setBaseStake(Math.max(0.35, Number(e.target.value) || 1))}
+                    className="mt-1 w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-md"
+                  />
+                </label>
+              ) : (
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="block">
+                    <span className="text-xs font-medium text-slate-600">Kelly Mult</span>
+                    <input
+                      type="number"
+                      step="0.05"
+                      min={0.05}
+                      max={0.5}
+                      value={kellyFraction}
+                      onChange={(e) => setKellyFraction(Math.max(0.05, Math.min(0.5, Number(e.target.value) || 0.25)))}
+                      className="mt-1 w-full px-2 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-md"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-xs font-medium text-slate-600">Max Cap %</span>
+                    <input
+                      type="number"
+                      step="0.005"
+                      min={0.005}
+                      max={0.1}
+                      value={maxStakeFraction}
+                      onChange={(e) =>
+                        setMaxStakeFraction(Math.max(0.005, Math.min(0.1, Number(e.target.value) || 0.02)))
+                      }
+                      className="mt-1 w-full px-2 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-md"
+                    />
+                  </label>
+                </div>
+              )}
+
+              {/* Kill-Switch Limits */}
+              <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200">
+                <label className="block">
+                  <span className="text-[11px] font-medium text-slate-600">Max Loss $</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={maxDailyLoss}
+                    onChange={(e) => setMaxDailyLoss(Math.max(1, Number(e.target.value) || 5))}
+                    className="mt-1 w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-[11px] font-medium text-slate-600">Max Streak</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={maxConsecLosses}
+                    onChange={(e) => setMaxConsecLosses(Math.max(1, Number(e.target.value) || 4))}
+                    className="mt-1 w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-[11px] font-medium text-slate-600">LL Deg</span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min={0.01}
+                    max={0.2}
+                    value={maxLogLossDeg}
+                    onChange={(e) => setMaxLogLossDeg(Math.max(0.01, Number(e.target.value) || 0.03))}
+                    className="mt-1 w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded"
+                  />
+                </label>
+              </div>
             </div>
           </div>
 
@@ -719,16 +971,28 @@ export default function App() {
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-slate-500">Implied Break-Even</span>
+              <span className="text-slate-500">Break-Even (1/payout)</span>
               <span className="font-mono tabular-nums font-semibold text-slate-900">
                 {(activeBE * 100).toFixed(2)}%
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-slate-500">Signal Gate Threshold</span>
+              <span className="text-slate-500">Required Prob (be+edge)</span>
               <span className="font-mono tabular-nums font-semibold text-teal-800">
-                {((activeBE + minEdge + safetyBuffer) * 100).toFixed(2)}%
+                {((activeBE + minEdge) * 100).toFixed(2)}%
               </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">Retrain Cadence</span>
+              <input
+                type="number"
+                min={50}
+                max={1000}
+                step={50}
+                value={retrainEvery}
+                onChange={(e) => setRetrainEvery(Math.max(50, Number(e.target.value) || 200))}
+                className="w-20 px-1.5 py-0.5 text-right text-xs font-mono tabular-nums border border-slate-200 rounded"
+              />
             </div>
           </div>
         </aside>
@@ -738,11 +1002,7 @@ export default function App() {
           {/* Context Metadata Strip (Unboxed typography with · separators, zero pills) */}
           <div className="flex flex-wrap items-center justify-between gap-4 pb-3 border-b border-slate-200">
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 font-mono tabular-nums">
-              <span
-                className={`font-semibold ${
-                  feedMode === 'simulate' ? 'text-amber-700' : 'text-emerald-700'
-                }`}
-              >
+              <span className={`font-semibold ${feedMode === 'simulate' ? 'text-amber-700' : 'text-emerald-700'}`}>
                 {feedMode === 'simulate' ? 'SIMULATION MODE (--simulate)' : 'LIVE DERIV WEBSOCKET'}
               </span>
               <span aria-hidden="true">·</span>
@@ -754,24 +1014,55 @@ export default function App() {
                 {family === ContractFamily.MATCHES_DIFFERS ? ` ${targetDigit}` : ''}
               </span>
               <span aria-hidden="true">·</span>
-              <span>{ticks.length} ticks buffered</span>
+              <span>{rolloutStage}</span>
               <span aria-hidden="true">·</span>
-              <span>
-                Payout {activePayout.toFixed(4)} (BE {(activeBE * 100).toFixed(2)}%)
+              <span
+                className={`font-semibold ${
+                  sessionStatus === 'KILLED'
+                    ? 'text-rose-700'
+                    : sessionStatus === 'OBSERVE_ONLY'
+                      ? 'text-amber-700'
+                      : 'text-emerald-700'
+                }`}
+              >
+                STATUS: {sessionStatus}
               </span>
             </div>
 
             {wfSummary && (
               <div className="text-xs font-mono tabular-nums">
-                <span className="text-slate-500 mr-1.5">OOS Skill Check:</span>
-                <span className={wfSummary.hasOutOfSampleSkill ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
-                  {wfSummary.hasOutOfSampleSkill
-                    ? 'MLP BEATS BASELINES ON LOG-LOSS & BRIER'
-                    : 'NO OOS SKILL OVER BASELINES (HOLD RECOMMENDED)'}
+                <span className="text-slate-500 mr-1.5">Baseline Gate:</span>
+                <span
+                  className={
+                    wfSummary.baselineGate.passed ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'
+                  }
+                >
+                  {wfSummary.baselineGate.passed
+                    ? `PASSED (${wfSummary.baselineGate.foldsBeatingBothLogLoss}/${wfSummary.baselineGate.totalFolds} LL folds)`
+                    : `FAILED · LOCKED TO OBSERVE_ONLY`}
                 </span>
               </div>
             )}
           </div>
+
+          {killed && (
+            <div className="bg-rose-50 border border-rose-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-2.5 text-sm text-rose-900">
+                <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" />
+                <span>
+                  <strong>Kill-Switch Triggered (KILLED):</strong> {killReason}. All signals forced to HOLD.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={resetKillSwitch}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-900 bg-white border border-rose-300 rounded-md hover:bg-rose-100 whitespace-nowrap"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reset Kill-Switch
+              </button>
+            </div>
+          )}
 
           {wfError && (
             <div className="bg-rose-50 border border-rose-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-4">
@@ -797,13 +1088,15 @@ export default function App() {
           {activeTab === 'live' && (
             <div className="space-y-6">
               <div className="bg-white border border-slate-200 rounded-lg p-5">
-                <div className="flex flex-wrap items-center justify-between gap-4 mb-5">
+                <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
                   <div>
                     <h1 className="text-base font-semibold text-slate-900">
-                      Closed-Loop Tick Scoring & Audit Engine
+                      Closed-Loop Tick Scoring, EV Gate & Audit Engine
                     </h1>
                     <p className="text-sm text-slate-600 mt-0.5">
-                      Scores tick t strictly from causal history &le; t, gates against live proposal break-even, and resolves against tick t+1.
+                      {wfSummary
+                        ? `${wfSummary.featureProfile.featureCount} causal features · ${wfSummary.featureProfile.payoffSymmetry}`
+                        : 'Scores tick t strictly from causal history <= t, enforces walk-forward baseline gate, and resolves on tick t+1.'}
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -847,6 +1140,12 @@ export default function App() {
                   </div>
                 </div>
 
+                {wfSummary && !wfSummary.baselineGate.passed && (
+                  <div className="mb-4 px-4 py-2.5 bg-amber-50 border border-amber-200 rounded-md text-xs text-amber-900">
+                    <strong>OBSERVE_ONLY Lock Active:</strong> {wfSummary.baselineGate.reason}
+                  </div>
+                )}
+
                 {streamError && (
                   <div className="mb-4 p-3 bg-rose-50 border border-rose-200 rounded-md flex items-center justify-between gap-3 text-xs text-rose-800">
                     <span className="inline-flex items-center gap-2">
@@ -866,7 +1165,7 @@ export default function App() {
                 {/* Primary KPI Grid */}
                 <div className="grid grid-cols-2 md:grid-cols-5 gap-4 py-4 border-y border-slate-200">
                   <div>
-                    <div className="text-xs text-slate-500">Current Signal Gate</div>
+                    <div className="text-xs text-slate-500">Signal Gate &amp; Hold Reason</div>
                     <div
                       className={`text-xl font-bold font-mono mt-1 ${
                         pendingScore?.action === 'TRADE' ? 'text-emerald-700' : 'text-slate-900'
@@ -875,19 +1174,33 @@ export default function App() {
                       {pendingScore ? pendingScore.action : 'IDLE'}
                     </div>
                     <div className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
-                      {pendingScore
-                        ? `Edge ${pendingScore.edge >= 0 ? '+' : ''}${(pendingScore.edge * 100).toFixed(2)}%`
-                        : 'Awaiting stream tick'}
+                      {pendingScore ? `reason: ${pendingScore.holdReason}` : 'Awaiting stream tick'}
                     </div>
                   </div>
 
                   <div>
-                    <div className="text-xs text-slate-500">MLP p_hat vs Break-Even</div>
+                    <div className="text-xs text-slate-500">p(MLP) vs Break-Even</div>
                     <div className="text-xl font-semibold font-mono tabular-nums text-slate-900 mt-1">
                       {pendingScore ? `${(pendingScore.pMlp * 100).toFixed(2)}%` : '—'}
                     </div>
                     <div className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
-                      BE {(activeBE * 100).toFixed(2)}% · Req {((activeBE + minEdge + safetyBuffer) * 100).toFixed(2)}%
+                      BE {(activeBE * 100).toFixed(2)}% · Req {((activeBE + minEdge) * 100).toFixed(2)}%
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-xs text-slate-500">Unit EV &amp; Rec Stake</div>
+                    <div
+                      className={`text-xl font-semibold font-mono tabular-nums mt-1 ${
+                        (pendingScore?.ev ?? 0) > 0 ? 'text-emerald-700' : 'text-slate-900'
+                      }`}
+                    >
+                      {pendingScore
+                        ? `${pendingScore.ev >= 0 ? '+' : ''}${pendingScore.ev.toFixed(4)}`
+                        : '—'}
+                    </div>
+                    <div className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
+                      {pendingScore ? `Stake $${pendingScore.stake.toFixed(2)} (${sizingMode})` : `Mode: ${sizingMode}`}
                     </div>
                   </div>
 
@@ -898,23 +1211,13 @@ export default function App() {
                     </div>
                     <div className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
                       {liveCalibration
-                        ? `Markov ${liveCalibration.llMarkov.toFixed(4)} · Base ${liveCalibration.llBase.toFixed(4)}`
+                        ? `Mk ${liveCalibration.llMarkov.toFixed(4)} · Base ${liveCalibration.llBase.toFixed(4)}`
                         : 'Need >= 1 resolved tick'}
                     </div>
                   </div>
 
                   <div>
-                    <div className="text-xs text-slate-500">Executed Trades / Resolved</div>
-                    <div className="text-xl font-semibold font-mono tabular-nums text-slate-900 mt-1">
-                      {liveCalibration ? `${liveCalibration.nTrades} / ${liveCalibration.n}` : '0 / 0'}
-                    </div>
-                    <div className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
-                      Hit rate: {liveCalibration ? `${(liveCalibration.hitRate * 100).toFixed(1)}%` : '—'}
-                    </div>
-                  </div>
-
-                  <div>
-                    <div className="text-xs text-slate-500">Session P&amp;L ($1/trade)</div>
+                    <div className="text-xs text-slate-500">Session P&amp;L / Trades</div>
                     <div
                       className={`text-xl font-semibold font-mono tabular-nums mt-1 ${
                         (liveCalibration?.cumPnl ?? 0) >= 0 ? 'text-emerald-700' : 'text-rose-700'
@@ -925,7 +1228,9 @@ export default function App() {
                         : '+0.00'}
                     </div>
                     <div className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
-                      Status: {streamStatus.toUpperCase()}
+                      {liveCalibration
+                        ? `${liveCalibration.nTrades} trades / ${liveCalibration.n} ticks`
+                        : `Stream: ${streamStatus.toUpperCase()}`}
                     </div>
                   </div>
                 </div>
@@ -971,7 +1276,7 @@ export default function App() {
               <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
                 <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
                   <h2 className="text-sm font-semibold text-slate-900">
-                    Closed-Loop Prediction Audit Log (Tick t &rarr; Tick t+1)
+                    Closed-Loop Prediction &amp; EV Audit Log (Tick t &rarr; Tick t+1)
                   </h2>
                   <span className="text-xs font-mono tabular-nums text-slate-500">
                     Showing latest {auditRows.length} resolved ticks
@@ -990,8 +1295,9 @@ export default function App() {
                           <th className="text-right font-medium px-3 py-2.5">Quote t+1</th>
                           <th className="text-right font-medium px-3 py-2.5">Digit</th>
                           <th className="text-left font-medium px-3 py-2.5">Gate</th>
+                          <th className="text-left font-medium px-3 py-2.5">Hold Reason</th>
+                          <th className="text-right font-medium px-3 py-2.5">Stake</th>
                           <th className="text-right font-medium px-3 py-2.5">p(MLP)</th>
-                          <th className="text-right font-medium px-3 py-2.5">p(Markov)</th>
                           <th className="text-right font-medium px-3 py-2.5">BE Prob</th>
                           <th className="text-right font-medium px-3 py-2.5">EV/$1</th>
                           <th className="text-right font-medium px-3 py-2.5">Outcome</th>
@@ -1017,10 +1323,9 @@ export default function App() {
                             >
                               {row.action}
                             </td>
+                            <td className="px-3 py-2 text-slate-600">{row.holdReason}</td>
+                            <td className="px-3 py-2 text-right">${row.stake.toFixed(2)}</td>
                             <td className="px-3 py-2 text-right">{(row.pMlp * 100).toFixed(2)}%</td>
-                            <td className="px-3 py-2 text-right text-slate-600">
-                              {(row.pMarkov * 100).toFixed(2)}%
-                            </td>
                             <td className="px-3 py-2 text-right text-slate-600">
                               {(row.breakEvenP * 100).toFixed(2)}%
                             </td>
@@ -1058,17 +1363,58 @@ export default function App() {
             <div className="space-y-6">
               {wfSummary ? (
                 <>
+                  {/* Formal Baseline Gatekeeper Card */}
                   <div className="bg-white border border-slate-200 rounded-lg p-5">
-                    <div className="flex flex-wrap items-start justify-between gap-4 mb-4">
+                    <div className="flex flex-wrap items-start justify-between gap-4 mb-3">
                       <div>
                         <h2 className="text-base font-semibold text-slate-900">
-                          Out-of-Sample Walk-Forward Model Comparison
+                          Walk-Forward Baseline Gatekeeper &amp; Feature Profile
                         </h2>
                         <p className="text-sm text-slate-600 mt-0.5">
-                          Evaluated across {wfSummary.nFolds} strictly chronological folds ({wfSummary.totalTestSamples} unseen ticks). Models are only trusted when they beat both baselines on log-loss and Brier score.
+                          Requires ManualMLP to beat both EmpiricalBaseRateBaseline and Lag1MarkovBaseline on aggregate log-loss, Brier score, and strict majority of chronological folds.
                         </p>
                       </div>
+                      <span
+                        className={`text-xs font-mono font-semibold px-3 py-1.5 rounded border ${
+                          wfSummary.baselineGate.passed
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                            : 'bg-amber-50 border-amber-200 text-amber-900'
+                        }`}
+                      >
+                        {wfSummary.baselineGate.passed ? 'GATE PASSED' : 'GATE FAILED · OBSERVE_ONLY'}
+                      </span>
                     </div>
+
+                    <div className="text-xs font-mono text-slate-700 bg-slate-50 border border-slate-200 rounded-md px-3.5 py-2.5 mb-4">
+                      {wfSummary.baselineGate.reason}
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs border-t border-slate-200 pt-4">
+                      <div>
+                        <div className="text-slate-500">Fold Wins (Log-Loss / Brier)</div>
+                        <div className="font-mono tabular-nums font-semibold text-slate-900 mt-1">
+                          {wfSummary.baselineGate.foldsBeatingBothLogLoss}/{wfSummary.baselineGate.totalFolds} LL ·{' '}
+                          {wfSummary.baselineGate.foldsBeatingBothBrier}/{wfSummary.baselineGate.totalFolds} Brier
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">Feature Profile ({wfSummary.featureProfile.featureCount} dims)</div>
+                        <div className="font-medium text-slate-900 mt-1">
+                          {wfSummary.featureProfile.payoffSymmetry}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">Contract Risk Characteristic</div>
+                        <div className="text-slate-700 mt-1">{wfSummary.featureProfile.riskNote}</div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Aggregate Model Comparison */}
+                  <div className="bg-white border border-slate-200 rounded-lg p-5">
+                    <h2 className="text-base font-semibold text-slate-900 mb-3">
+                      Out-of-Sample Walk-Forward Model Comparison ({wfSummary.nFolds} folds · {wfSummary.totalTestSamples} ticks)
+                    </h2>
 
                     <div className="overflow-x-auto">
                       <table className="w-full text-xs">
@@ -1078,7 +1424,7 @@ export default function App() {
                             <th className="text-right font-medium px-3 py-2.5">Log-Loss</th>
                             <th className="text-right font-medium px-3 py-2.5">Brier Score</th>
                             <th className="text-right font-medium px-3 py-2.5">ECE</th>
-                            <th className="text-right font-medium px-3 py-2.5">Trades</th>
+                            <th className="text-right font-medium px-3 py-2.5">Gated Trades</th>
                             <th className="text-right font-medium px-3 py-2.5">Hit Rate</th>
                             <th className="text-right font-medium px-3 py-2.5">Realized P&amp;L</th>
                             <th className="text-right font-medium px-4 py-2.5">ROI / Trade</th>
@@ -1098,7 +1444,9 @@ export default function App() {
                               <td className="px-3 py-3 text-right">{row.rep.brierScore.toFixed(5)}</td>
                               <td className="px-3 py-3 text-right">{(row.rep.ece * 100).toFixed(2)}%</td>
                               <td className="px-3 py-3 text-right">{row.rep.nTrades}</td>
-                              <td className="px-3 py-3 text-right">{(row.rep.hitRate * 100).toFixed(2)}%</td>
+                              <td className="px-3 py-3 text-right">
+                                {row.rep.nTrades > 0 ? `${(row.rep.hitRate * 100).toFixed(2)}%` : '—'}
+                              </td>
                               <td
                                 className={`px-3 py-3 text-right font-semibold ${
                                   row.rep.realizedPnl >= 0 ? 'text-emerald-700' : 'text-rose-700'
@@ -1107,17 +1455,13 @@ export default function App() {
                                 {row.rep.realizedPnl >= 0 ? '+' : ''}
                                 {row.rep.realizedPnl.toFixed(2)}
                               </td>
-                              <td className="px-4 py-3 text-right">{(row.rep.roi * 100).toFixed(2)}%</td>
+                              <td className="px-4 py-3 text-right">
+                                {row.rep.nTrades > 0 ? `${(row.rep.roi * 100).toFixed(2)}%` : '—'}
+                              </td>
                             </tr>
                           ))}
                         </tbody>
                       </table>
-                    </div>
-
-                    <div className="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-600">
-                      {wfSummary.hasOutOfSampleSkill
-                        ? 'Empirical Result: ManualMLP achieved lower out-of-sample log-loss and Brier score than both analytical baselines across the tested folds.'
-                        : 'Empirical Result: ManualMLP did NOT outperform the naive Empirical Base Rate and Lag-1 Markov baselines out-of-sample. Under an i.i.d. or martingale tick process, apparent in-sample patterns are noise and house edge dominates. Signal gating defaults to HOLD.'}
                     </div>
                   </div>
 
@@ -1128,10 +1472,10 @@ export default function App() {
 
                     <div className="bg-white border border-slate-200 rounded-lg p-5">
                       <h3 className="text-sm font-semibold text-slate-900 mb-1">
-                        Confidence Threshold Sweep (Low-Sample Guard)
+                        Descriptive Edge Sensitivity (Non-Tuning Diagnostic)
                       </h3>
                       <p className="text-xs text-slate-500 mb-3">
-                        Inspects trade count (nTrades) alongside ROI to expose small-sample variance traps.
+                        Inspects trade count (nTrades) across edge thresholds; never used for parameter selection or bypassing the baseline gate.
                       </p>
                       <table className="w-full text-xs">
                         <thead className="bg-slate-50 border-y border-slate-200 text-slate-600">

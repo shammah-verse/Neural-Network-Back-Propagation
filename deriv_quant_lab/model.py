@@ -86,8 +86,9 @@ def evaluate_predictions(
     y_prob: np.ndarray,
     payout: float,
     min_edge: float = 0.01,
-    safety_buffer: float = 0.005,
+    safety_buffer: float = 0.0,
     min_ev: float = 0.0,
+    gate_passed: bool = True,
 ) -> EvaluationReport:
     ll = binary_log_loss(y_true, y_prob)
     bs = brier_score(y_true, y_prob)
@@ -101,8 +102,9 @@ def evaluate_predictions(
             prob=float(yp),
             payout=payout,
             min_edge=min_edge,
-            safety_buffer=safety_buffer,
             min_ev=min_ev,
+            gate_passed=gate_passed,
+            safety_buffer=safety_buffer,
         )
         if sig.action == "TRADE":
             n_trades += 1

@@ -241,7 +241,7 @@ export const StakingDPView: React.FC<StakingDPViewProps> = ({
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
             {(
               [
-                { id: 'flat', label: 'Flat Unit' },
+                { id: 'flat_unit', label: 'Flat Unit' },
                 { id: 'fractional_kelly', label: 'Fractional Kelly' },
                 { id: 'isolated_martingale', label: 'Isolated Progression' },
               ] as const

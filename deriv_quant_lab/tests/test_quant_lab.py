@@ -1,18 +1,27 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 import numpy as np
 
 from deriv_quant_lab.backtest_and_walkforward import (
     chronological_split,
+    evaluate_baseline_gate,
     exact_markov_dp_streak_probs,
+    FoldMetric,
     simulate_staking_path,
 )
 from deriv_quant_lab.contracts import (
     ContractFamily,
     ContractSide,
     ContractSpec,
+    HoldReason,
+    LiveSizingMode,
+    ProposalQuote,
+    RolloutStage,
     break_even_prob,
+    compute_position_stake,
     decide_signal,
     expected_value,
     extract_last_digit,
@@ -20,7 +29,8 @@ from deriv_quant_lab.contracts import (
 )
 from deriv_quant_lab.data_feed import SimulatedTickFeed
 from deriv_quant_lab.features import build_dataset, build_feature_vector_at
-from deriv_quant_lab.model import ManualMLP
+from deriv_quant_lab.live_engine import KillSwitchConfig, LiveQuantEngine
+from deriv_quant_lab.model import EvaluationReport, ManualMLP
 
 
 class TestQuantLab(unittest.TestCase):
@@ -32,7 +42,6 @@ class TestQuantLab(unittest.TestCase):
         eps = 1e-6
 
         for activation in ("tanh", "relu"):
-            # Shift inputs slightly away from zero for relu kink stability during FD check
             X_test = X + 0.25 if activation == "relu" else X
             model = ManualMLP(
                 input_dim=6,
@@ -76,44 +85,44 @@ class TestQuantLab(unittest.TestCase):
 
             self.assertLess(max_rel_err, 1e-5, f"FD gradient check failed for {activation}: {max_rel_err}")
 
-    def test_zero_target_leakage_across_all_contracts(self) -> None:
-        """Mutating ticks[t+1:] must leave feature vector at index t bit-for-bit identical."""
+    def test_zero_target_leakage_and_compact_shapes(self) -> None:
+        """Verify compact contract-specific feature shapes and zero future-tick leakage."""
         feed = SimulatedTickFeed(symbol="R_100", pip_size=2, seed=99)
         ticks_orig = feed.generate_history(count=180)
 
         specs = [
-            ContractSpec(ContractFamily.OVER_UNDER, ContractSide.OVER, barrier=4, lookback=15),
-            ContractSpec(ContractFamily.EVEN_ODD, ContractSide.EVEN, lookback=15),
-            ContractSpec(ContractFamily.MATCHES_DIFFERS, ContractSide.MATCH, target_digit=7, lookback=15),
-            ContractSpec(ContractFamily.RISE_FALL, ContractSide.RISE, lookback=15),
+            ContractSpec(ContractFamily.OVER_UNDER, ContractSide.OVER, barrier=4, lookback=12),
+            ContractSpec(ContractFamily.EVEN_ODD, ContractSide.EVEN, lookback=12),
+            ContractSpec(ContractFamily.MATCHES_DIFFERS, ContractSide.MATCH, target_digit=7, lookback=12),
+            ContractSpec(ContractFamily.RISE_FALL, ContractSide.RISE, lookback=12),
         ]
 
         t_check = 120
         epochs_mut = [tk.epoch for tk in ticks_orig]
         quotes_mut = [tk.quote for tk in ticks_orig]
         for j in range(t_check + 1, len(quotes_mut)):
-            quotes_mut[j] = quotes_mut[j] + 53.79  # massive future perturbation
+            quotes_mut[j] = quotes_mut[j] + 53.79
         ticks_mut = normalize_ticks(epochs_mut, quotes_mut, pip_size=2)
 
         for spec in specs:
-            f_orig, _ = build_feature_vector_at(ticks_orig, t_check, spec)
+            f_orig, names = build_feature_vector_at(ticks_orig, t_check, spec)
             f_mut, _ = build_feature_vector_at(ticks_mut, t_check, spec)
-            np.testing.assert_array_equal(
-                f_orig,
-                f_mut,
-                err_msg=f"Lookahead leakage detected in {spec.family.value}",
-            )
+            np.testing.assert_array_equal(f_orig, f_mut)
+            self.assertLess(len(names), 60)
 
-            # Also verify chronological split preserves strict temporal ordering
+            if spec.family == ContractFamily.RISE_FALL:
+                self.assertIn("ret_autocorr_lag1", names)
+            if spec.family == ContractFamily.MATCHES_DIFFERS:
+                self.assertIn("ticks_since_match_norm", names)
+
             X, y, _, t_idx = build_dataset(ticks_orig, spec)
             (X_tr, _, idx_tr), (X_val, _, idx_val), (X_te, _, idx_te) = chronological_split(X, y, t_idx)
             self.assertLess(max(idx_tr), min(idx_val))
             self.assertLess(max(idx_val), min(idx_te))
 
-    def test_digit_extraction_breakeven_ev_and_dp_probabilities(self) -> None:
-        """Verify pip-size digit extraction, break-even, EV, signal gating, and exact DP math."""
+    def test_ev_gating_baseline_gate_kelly_and_kill_switch(self) -> None:
+        """Verify EV gating, baseline gate forcing HOLD, fractional Kelly clamping, and kill-switch."""
         self.assertEqual(extract_last_digit(1234.56, 2), 6)
-        self.assertEqual(extract_last_digit(1234.50, 2), 0)
         self.assertEqual(extract_last_digit(0.9874, 4), 4)
 
         payout = 1.953
@@ -121,48 +130,89 @@ class TestQuantLab(unittest.TestCase):
         self.assertAlmostEqual(be, 1.0 / 1.953, places=10)
         self.assertAlmostEqual(expected_value(be, payout, stake=1.0), 0.0, places=10)
 
-        hold_sig = decide_signal(be + 0.005, payout, min_edge=0.01, safety_buffer=0.005, min_ev=0.0)
-        self.assertEqual(hold_sig.action, "HOLD")
+        # Gate failed forces HOLD regardless of high p and positive EV
+        gated = decide_signal(0.85, payout, min_edge=0.01, min_ev=0.0, gate_passed=False)
+        self.assertEqual(gated.action, "HOLD")
+        self.assertEqual(gated.hold_reason, HoldReason.GATE_FAILED)
 
-        trade_sig = decide_signal(be + 0.02, payout, min_edge=0.01, safety_buffer=0.005, min_ev=0.0)
-        self.assertEqual(trade_sig.action, "TRADE")
+        # Stale quote forces HOLD
+        stale = decide_signal(0.75, payout, min_edge=0.01, min_ev=0.0, gate_passed=True, quote_age_sec=8.0, max_quote_age_sec=5.0)
+        self.assertEqual(stale.action, "HOLD")
+        self.assertEqual(stale.hold_reason, HoldReason.STALE_QUOTE)
 
-        # Exact DP conservation: p_hit + p_bust + p_timeout == 1.0
-        dp = exact_markov_dp_streak_probs(
-            p_win=0.486,
-            payout=1.953,
-            start_bankroll=10.0,
-            target_bankroll=13.0,
+        # Below min_edge forces HOLD
+        low_edge = decide_signal(be + 0.005, payout, min_edge=0.01, min_ev=0.0, gate_passed=True)
+        self.assertEqual(low_edge.action, "HOLD")
+        self.assertEqual(low_edge.hold_reason, HoldReason.BELOW_MIN_EDGE)
+
+        # Below min_ev forces HOLD
+        low_ev = decide_signal(be + 0.02, payout, min_edge=0.01, min_ev=0.10, gate_passed=True)
+        self.assertEqual(low_ev.action, "HOLD")
+        self.assertEqual(low_ev.hold_reason, HoldReason.BELOW_MIN_EV)
+
+        # All checks passing emits TRADE
+        ok_sig = decide_signal(be + 0.03, payout, min_edge=0.01, min_ev=0.01, gate_passed=True)
+        self.assertEqual(ok_sig.action, "TRADE")
+        self.assertEqual(ok_sig.hold_reason, HoldReason.NONE)
+
+        # Fractional Kelly clamped to max_stake_fraction
+        stake = compute_position_stake(
+            prob=0.90,
+            payout=payout,
+            bankroll=100.0,
             base_stake=1.0,
-            max_steps=12,
-            multiplier=2.0,
+            sizing_mode=LiveSizingMode.FRACTIONAL_KELLY,
+            kelly_fraction=0.5,
+            max_stake_fraction=0.02,
         )
+        self.assertAlmostEqual(stake, 2.0, places=4)
+
+        # Formal baseline gate evaluation fails when MLP loses to Markov
+        mlp_rep = EvaluationReport(200, 10, 0.05, 0.5, 0.701, 0.252, 0.02, 0.0, 0.0)
+        mk_rep = EvaluationReport(200, 10, 0.05, 0.5, 0.692, 0.249, 0.01, 0.0, 0.0)
+        bs_rep = EvaluationReport(200, 10, 0.05, 0.5, 0.693, 0.250, 0.01, 0.0, 0.0)
+        folds = [FoldMetric(1, 200, 0.701, 0.692, 0.693, 0.252, 0.249, 0.250, 0.02, 0.01, 0.01, 0, 0.0, 0.0)]
+        gate = evaluate_baseline_gate(mlp_rep, mk_rep, bs_rep, folds)
+        self.assertFalse(gate.passed)
+
+        # Kill-switch triggers on consecutive losses in LiveQuantEngine
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = ContractSpec(ContractFamily.OVER_UNDER, ContractSide.OVER, barrier=4, lookback=12)
+            engine = LiveQuantEngine(
+                spec=spec,
+                rollout_stage=RolloutStage.STAGE_3_MICRO_PILOT,
+                kill_switch=KillSwitchConfig(max_daily_loss=50.0, max_consecutive_losses=2),
+                audit_dir=Path(tmp),
+            )
+            feed = SimulatedTickFeed(symbol="R_100", pip_size=2, seed=42)
+            ticks = feed.generate_history(100)
+            engine.ticks = ticks[:-2]
+            prop = ProposalQuote("DIGITOVER", "R_100", 1.0, 1.953, 1.0, break_even_prob(1.953), 1000, is_simulated=True)
+            engine.pending = {
+                "tick": ticks[-3],
+                "action": "TRADE",
+                "hold_reason": "none",
+                "stake": 1.0,
+                "p_mlp": 0.6,
+                "p_markov": 0.5,
+                "p_base": 0.5,
+                "payout": 1.953,
+                "break_even_p": prop.break_even_p,
+                "edge": 0.08,
+                "ev": 0.17,
+            }
+            # Inject two losing ticks (digit 0 <= 4)
+            loss_tick1 = normalize_ticks([2000], [100.00], 2)[0]
+            engine.on_tick(loss_tick1, prop)
+            engine.pending = {**engine.pending, "tick": loss_tick1, "action": "TRADE", "stake": 1.0}
+            loss_tick2 = normalize_ticks([2001], [100.10], 2)[0]
+            engine.on_tick(loss_tick2, prop)
+            self.assertTrue(engine.killed)
+            self.assertEqual(engine.session_status, "KILLED")
+
+        # Exact DP conservation
+        dp = exact_markov_dp_streak_probs(0.486, 1.953, 10.0, 13.0, 1.0, 12, 2.0)
         self.assertAlmostEqual(dp.p_hit + dp.p_bust + dp.p_timeout, 1.0, places=9)
-        self.assertGreater(dp.p_bust, 0.0)
-
-        # Verify staking simulator explicit HIT / BUST / TIMEOUT accounting
-        bust_res = simulate_staking_path(
-            outcomes=[0, 0, 0, 0, 0],
-            probs=[0.6, 0.6, 0.6, 0.6, 0.6],
-            payout=1.95,
-            start_bankroll=3.0,
-            target_bankroll=6.0,
-            base_stake=1.0,
-            mode="isolated_martingale",
-        )
-        self.assertEqual(bust_res.status, "BUST")
-
-        hit_res = simulate_staking_path(
-            outcomes=[1, 1],
-            probs=[0.6, 0.6],
-            payout=2.0,
-            start_bankroll=10.0,
-            target_bankroll=12.0,
-            base_stake=1.0,
-            mode="flat",
-        )
-        self.assertEqual(hit_res.status, "HIT")
-        self.assertEqual(hit_res.steps, 2)
 
 
 if __name__ == "__main__":

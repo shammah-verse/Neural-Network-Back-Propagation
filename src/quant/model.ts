@@ -128,8 +128,9 @@ export function evaluatePredictions(
   yProb: readonly number[],
   payout: number,
   minEdge = 0.01,
-  safetyBuffer = 0.005,
-  minEv = 0.0
+  safetyBuffer = 0.0,
+  minEv = 0.0,
+  gatePassed = true
 ): EvaluationReport {
   const ll = binaryLogLoss(yTrue, yProb);
   const bs = brierScore(yTrue, yProb);
@@ -139,7 +140,14 @@ export function evaluatePredictions(
   let wins = 0;
   let pnl = 0;
   for (let i = 0; i < yTrue.length; i++) {
-    const sig = decideSignal(yProb[i], payout, minEdge, safetyBuffer, minEv);
+    const sig = decideSignal({
+      prob: yProb[i],
+      payout,
+      minEdge,
+      minEv,
+      gatePassed,
+      safetyBuffer,
+    });
     if (sig.action === 'TRADE') {
       nTrades += 1;
       if (yTrue[i] === 1) {

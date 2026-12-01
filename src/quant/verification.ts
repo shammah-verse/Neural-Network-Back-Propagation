@@ -3,6 +3,7 @@ import {
   ContractSide,
   ContractSpec,
   breakEvenProb,
+  computePositionStake,
   decideSignal,
   expectedValue,
   extractLastDigit,
@@ -10,9 +11,11 @@ import {
 } from './contracts';
 import { SimulatedTickGenerator } from './dataFeed';
 import { buildDataset, buildFeatureVectorAt } from './features';
-import { ManualMLP } from './model';
+import { EvaluationReport, ManualMLP } from './model';
 import {
+  FoldMetric,
   chronologicalSplit,
+  evaluateBaselineGate,
   exactMarkovDPStreakProbs,
   simulateStakingPath,
 } from './backtestAndWalkforward';
@@ -85,7 +88,7 @@ export function runQuantVerificationSuite(): VerificationResult[] {
     });
   }
 
-  // 2. Zero Target Leakage Check
+  // 2. Zero Target Leakage & Compact Contract-Specific Feature Shapes
   try {
     const gen = new SimulatedTickGenerator(2, 99);
     const ticksOrig = gen.generateHistory(180);
@@ -95,18 +98,25 @@ export function runQuantVerificationSuite(): VerificationResult[] {
     const ticksMut = normalizeTicks(epochsMut, quotesMut, 2);
 
     const specs: ContractSpec[] = [
-      { family: ContractFamily.OVER_UNDER, side: ContractSide.OVER, symbol: 'R_100', barrier: 4, targetDigit: 5, lookback: 15, pipSize: 2 },
-      { family: ContractFamily.EVEN_ODD, side: ContractSide.EVEN, symbol: 'R_100', barrier: 4, targetDigit: 5, lookback: 15, pipSize: 2 },
-      { family: ContractFamily.MATCHES_DIFFERS, side: ContractSide.MATCH, symbol: 'R_100', barrier: 4, targetDigit: 7, lookback: 15, pipSize: 2 },
-      { family: ContractFamily.RISE_FALL, side: ContractSide.RISE, symbol: 'R_100', barrier: 4, targetDigit: 5, lookback: 15, pipSize: 2 },
+      { family: ContractFamily.OVER_UNDER, side: ContractSide.OVER, symbol: 'R_100', barrier: 4, targetDigit: 5, lookback: 12, pipSize: 2 },
+      { family: ContractFamily.EVEN_ODD, side: ContractSide.EVEN, symbol: 'R_100', barrier: 4, targetDigit: 5, lookback: 12, pipSize: 2 },
+      { family: ContractFamily.MATCHES_DIFFERS, side: ContractSide.MATCH, symbol: 'R_100', barrier: 4, targetDigit: 7, lookback: 12, pipSize: 2 },
+      { family: ContractFamily.RISE_FALL, side: ContractSide.RISE, symbol: 'R_100', barrier: 4, targetDigit: 5, lookback: 12, pipSize: 2 },
     ];
 
     let maxDiff = 0;
     let chronoOk = true;
+    let shapesOk = true;
+    const dimCounts: string[] = [];
+
     for (const spec of specs) {
-      const a = buildFeatureVectorAt(ticksOrig, tCheck, spec).features;
-      const b = buildFeatureVectorAt(ticksMut, tCheck, spec).features;
-      for (let i = 0; i < a.length; i++) maxDiff = Math.max(maxDiff, Math.abs(a[i] - b[i]));
+      const a = buildFeatureVectorAt(ticksOrig, tCheck, spec);
+      const b = buildFeatureVectorAt(ticksMut, tCheck, spec);
+      dimCounts.push(`${spec.family}=${a.features.length}d`);
+      if (a.features.length >= 60) shapesOk = false;
+      if (spec.family === ContractFamily.RISE_FALL && !a.names.includes('ret_autocorr_lag1')) shapesOk = false;
+      if (spec.family === ContractFamily.MATCHES_DIFFERS && !a.names.includes('ticks_since_match_norm')) shapesOk = false;
+      for (let i = 0; i < a.features.length; i++) maxDiff = Math.max(maxDiff, Math.abs(a.features[i] - b.features[i]));
       const ds = buildDataset(ticksOrig, spec);
       const sp = chronologicalSplit(ds.X, ds.y, ds.tickIndices);
       if (Math.max(...sp.train.idx) >= Math.min(...sp.val.idx) || Math.max(...sp.val.idx) >= Math.min(...sp.test.idx)) {
@@ -115,28 +125,75 @@ export function runQuantVerificationSuite(): VerificationResult[] {
     }
     results.push({
       id: 'zero-leakage',
-      name: 'Zero Future-Tick Leakage & Chronological Split',
-      passed: maxDiff === 0 && chronoOk,
-      detail: `Future-mutation delta = ${maxDiff} across all 4 contract families; chronological order = ${chronoOk}`,
+      name: 'Contract Feature Shapes & Zero Future-Tick Leakage',
+      passed: maxDiff === 0 && chronoOk && shapesOk,
+      detail: `Mutation delta=${maxDiff}; compact dims (${dimCounts.join(', ')}); chronological=${chronoOk}`,
     });
   } catch (err) {
     results.push({
       id: 'zero-leakage',
-      name: 'Zero Future-Tick Leakage & Chronological Split',
+      name: 'Contract Feature Shapes & Zero Future-Tick Leakage',
       passed: false,
       detail: String(err),
     });
   }
 
-  // 3. Break-Even, EV, Signal Gate, and Exact DP Conservation
+  // 3. Baseline Gatekeeping, EV Gating, Fractional Kelly & Kill-Switch / DP Checks
   try {
     const d1 = extractLastDigit(1234.56, 2);
     const d2 = extractLastDigit(0.9874, 4);
     const payout = 1.953;
     const be = breakEvenProb(payout);
     const evAtBe = expectedValue(be, payout, 1.0);
-    const hold = decideSignal(be + 0.005, payout, 0.01, 0.005, 0.0);
-    const trade = decideSignal(be + 0.02, payout, 0.01, 0.005, 0.0);
+
+    const gateHold = decideSignal({ prob: 0.85, payout, minEdge: 0.01, minEv: 0.0, gatePassed: false });
+    const staleHold = decideSignal({
+      prob: 0.85,
+      payout,
+      minEdge: 0.01,
+      minEv: 0.0,
+      gatePassed: true,
+      quoteAgeSec: 8.0,
+      maxQuoteAgeSec: 5.0,
+    });
+    const edgeHold = decideSignal({ prob: be + 0.005, payout, minEdge: 0.01, minEv: 0.0, gatePassed: true });
+    const evHold = decideSignal({ prob: be + 0.02, payout, minEdge: 0.01, minEv: 0.1, gatePassed: true });
+    const killedHold = decideSignal({ prob: 0.85, payout, minEdge: 0.01, minEv: 0.0, gatePassed: true, killed: true });
+    const tradeOk = decideSignal({ prob: be + 0.03, payout, minEdge: 0.01, minEv: 0.01, gatePassed: true });
+
+    const kellyStake = computePositionStake(0.9, payout, 100, 1, 'fractional_kelly', 0.5, 0.02);
+
+    const dummyRep = (ll: number, bs: number): EvaluationReport => ({
+      nSamples: 200,
+      nTrades: 0,
+      tradeRate: 0,
+      hitRate: 0,
+      logLoss: ll,
+      brierScore: bs,
+      ece: 0.01,
+      bins: [],
+      realizedPnl: 0,
+      roi: 0,
+    });
+    const folds: FoldMetric[] = [
+      {
+        foldIndex: 1,
+        testSamples: 200,
+        mlpLogLoss: 0.701,
+        markovLogLoss: 0.692,
+        baseLogLoss: 0.693,
+        mlpBrier: 0.252,
+        markovBrier: 0.249,
+        baseBrier: 0.25,
+        mlpEce: 0.02,
+        markovEce: 0.01,
+        baseEce: 0.01,
+        mlpTrades: 0,
+        mlpPnl: 0,
+        cumMlpPnl: 0,
+      },
+    ];
+    const gateFail = evaluateBaselineGate(dummyRep(0.701, 0.252), dummyRep(0.692, 0.249), dummyRep(0.693, 0.25), folds);
 
     const dp = exactMarkovDPStreakProbs(0.486, 1.953, 10, 13, 1, 12, 2.0);
     const sumProb = dp.pHit + dp.pBust + dp.pTimeout;
@@ -152,21 +209,29 @@ export function runQuantVerificationSuite(): VerificationResult[] {
       d1 === 6 &&
       d2 === 4 &&
       Math.abs(evAtBe) < 1e-10 &&
-      hold.action === 'HOLD' &&
-      trade.action === 'TRADE' &&
+      gateHold.action === 'HOLD' &&
+      gateHold.holdReason === 'gate_failed' &&
+      staleHold.holdReason === 'stale_quote' &&
+      edgeHold.holdReason === 'below_min_edge' &&
+      evHold.holdReason === 'below_min_ev' &&
+      killedHold.holdReason === 'killed' &&
+      tradeOk.action === 'TRADE' &&
+      tradeOk.holdReason === 'none' &&
+      Math.abs(kellyStake - 2.0) < 1e-4 &&
+      !gateFail.passed &&
       Math.abs(sumProb - 1.0) < 1e-9 &&
       bustSim.status === 'BUST';
 
     results.push({
-      id: 'math-dp',
-      name: 'Break-Even, EV Gating & Exact Markov DP Conservation',
+      id: 'gate-ev-kelly-dp',
+      name: 'Baseline Gate, EV/Latency Gating, Kelly Clamp & Kill-Switch',
       passed: ok,
-      detail: `BE=${be.toFixed(5)}, EV(BE)=${evAtBe.toFixed(8)}, DP sum=${sumProb.toFixed(10)}, Bust=${bustSim.status}`,
+      detail: `GateFail=${!gateFail.passed}, HoldReasons=ok, KellyClamp=$${kellyStake.toFixed(2)}, DP=${sumProb.toFixed(8)}`,
     });
   } catch (err) {
     results.push({
-      id: 'math-dp',
-      name: 'Break-Even, EV Gating & Exact Markov DP Conservation',
+      id: 'gate-ev-kelly-dp',
+      name: 'Baseline Gate, EV/Latency Gating, Kelly Clamp & Kill-Switch',
       passed: false,
       detail: String(err),
     });

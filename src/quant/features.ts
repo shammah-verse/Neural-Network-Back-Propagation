@@ -7,6 +7,14 @@ import {
   validateContractSpec,
 } from './contracts';
 
+export interface ContractFeatureProfile {
+  family: ContractFamily;
+  side: ContractSide;
+  featureCount: number;
+  payoffSymmetry: string;
+  riskNote: string;
+}
+
 function pushOneHotDigit(vec: number[], names: string[], digit: number, prefix: string): void {
   for (let k = 0; k < 10; k++) {
     vec.push(k === digit ? 1 : 0);
@@ -25,6 +33,71 @@ function streakLength(flags: number[]): number {
   return last === 1 ? cnt : -cnt;
 }
 
+function causalLagAutocorr(values: readonly number[], lag: number): number {
+  const n = values.length;
+  if (n <= lag + 2) return 0;
+  const len = n - lag;
+  let meanX = 0;
+  let meanY = 0;
+  for (let i = 0; i < len; i++) {
+    meanX += values[i];
+    meanY += values[i + lag];
+  }
+  meanX /= len;
+  meanY /= len;
+
+  let cov = 0;
+  let varX = 0;
+  let varY = 0;
+  for (let i = 0; i < len; i++) {
+    const dx = values[i] - meanX;
+    const dy = values[i + lag] - meanY;
+    cov += dx * dy;
+    varX += dx * dx;
+    varY += dy * dy;
+  }
+  const denom = Math.sqrt(varX * varY);
+  if (denom < 1e-12) return 0;
+  return Math.max(-1, Math.min(1, cov / denom));
+}
+
+export function describeContractProfile(spec: ContractSpec, featureCount: number): ContractFeatureProfile {
+  if (spec.side === ContractSide.MATCH) {
+    return {
+      family: spec.family,
+      side: spec.side,
+      featureCount,
+      payoffSymmetry: 'Asymmetric Positive Skew (~10% base hit, ~9.09x payout)',
+      riskNote: 'Rare positive events with long losing streaks; high sensitivity to calibration tail accuracy.',
+    };
+  }
+  if (spec.side === ContractSide.DIFF) {
+    return {
+      family: spec.family,
+      side: spec.side,
+      featureCount,
+      payoffSymmetry: 'Asymmetric Negative Skew (~90% base hit, ~1.098x payout)',
+      riskNote: 'Frequent small wins (+0.098) where a single miss (-1.000) erases ~10 wins.',
+    };
+  }
+  if (spec.family === ContractFamily.RISE_FALL) {
+    return {
+      family: spec.family,
+      side: spec.side,
+      featureCount,
+      payoffSymmetry: 'Symmetric Binary (~50% base hit, ~1.953x payout)',
+      riskNote: 'Engineered from price deltas, return volatility, and lag return autocorrelation (ties lose).',
+    };
+  }
+  return {
+    family: spec.family,
+    side: spec.side,
+    featureCount,
+    payoffSymmetry: 'Barrier-Dependent Binary (compact feature dimensionality)',
+    riskNote: 'Compact lag + rolling rate + regime-shift features prevent overfitting noisy digit streams.',
+  };
+}
+
 export function buildFeatureVectorAt(
   ticks: readonly TickRecord[],
   tIdx: number,
@@ -41,39 +114,50 @@ export function buildFeatureVectorAt(
   const names: string[] = [];
 
   if (spec.family === ContractFamily.OVER_UNDER) {
-    for (let lag = 0; lag < digits.length; lag++) {
-      const d = digits[digits.length - 1 - lag];
-      pushOneHotDigit(features, names, d, `lag${lag}`);
+    const compactK = Math.min(10, digits.length);
+    const recentDigits = digits.slice(-compactK);
+    for (let lag = 0; lag < recentDigits.length; lag++) {
+      const d = recentDigits[recentDigits.length - 1 - lag];
+      const winFlag = spec.side === ContractSide.OVER ? (d > spec.barrier ? 1 : 0) : d < spec.barrier ? 1 : 0;
+      features.push(winFlag, d / 9);
+      names.push(`lag${lag}_barrier_win`, `lag${lag}_digit_norm`);
     }
-    const counts = new Array(10).fill(0);
-    for (const d of digits) counts[d] += 1;
-    for (let k = 0; k < 10; k++) {
-      features.push(counts[k] / digits.length);
-      names.push(`freq_d${k}`);
-    }
-    for (const w of [5, 10, 20, spec.lookback]) {
+
+    pushOneHotDigit(features, names, digits[digits.length - 1], 'curr');
+
+    const rates: Record<number, number> = {};
+    for (const w of [5, 10, 25, 50]) {
       const subStart = Math.max(0, tIdx - w + 1);
-      let over = 0;
-      let under = 0;
+      let wins = 0;
       const len = tIdx - subStart + 1;
       for (let j = subStart; j <= tIdx; j++) {
-        if (ticks[j].lastDigit > spec.barrier) over += 1;
-        if (ticks[j].lastDigit < spec.barrier) under += 1;
+        const d = ticks[j].lastDigit;
+        if (spec.side === ContractSide.OVER ? d > spec.barrier : d < spec.barrier) wins += 1;
       }
-      features.push(over / len, under / len);
-      names.push(`over_rate_${w}`, `under_rate_${w}`);
+      const r = wins / len;
+      rates[w] = r;
+      features.push(r);
+      names.push(`barrier_rate_${w}`);
     }
-    const flags = digits.map((d) =>
-      spec.side === ContractSide.OVER ? (d > spec.barrier ? 1 : 0) : d < spec.barrier ? 1 : 0
-    );
-    features.push(streakLength(flags) / 10);
+    features.push(rates[5] - rates[25], rates[10] - rates[50]);
+    names.push('regime_shift_5_25', 'regime_shift_10_50');
+
+    const streakFlags: number[] = [];
+    for (let j = Math.max(0, tIdx - 29); j <= tIdx; j++) {
+      const d = ticks[j].lastDigit;
+      streakFlags.push(spec.side === ContractSide.OVER ? (d > spec.barrier ? 1 : 0) : d < spec.barrier ? 1 : 0);
+    }
+    features.push(streakLength(streakFlags) / 10);
     names.push('barrier_streak_norm');
   } else if (spec.family === ContractFamily.EVEN_ODD) {
-    const parities = digits.map((d) => (d % 2 === 0 ? 1 : 0));
+    const compactK = Math.min(12, digits.length);
+    const parities = digits.slice(-compactK).map((d) => (d % 2 === 0 ? 1 : 0));
     for (let lag = 0; lag < parities.length; lag++) {
       features.push(parities[parities.length - 1 - lag]);
       names.push(`lag${lag}_is_even`);
     }
+
+    const ratios: Record<number, number> = {};
     for (const w of [5, 10, 25, 50]) {
       const subStart = Math.max(0, tIdx - w + 1);
       let evens = 0;
@@ -81,9 +165,15 @@ export function buildFeatureVectorAt(
       for (let j = subStart; j <= tIdx; j++) {
         if (ticks[j].lastDigit % 2 === 0) evens += 1;
       }
-      features.push(evens / len);
+      const r = evens / len;
+      ratios[w] = r;
+      features.push(r);
       names.push(`even_ratio_${w}`);
     }
+
+    features.push(ratios[5] - ratios[25], ratios[10] - ratios[50]);
+    names.push('parity_shift_5_25', 'parity_shift_10_50');
+
     let alt = 0;
     for (let i = 1; i < parities.length; i++) {
       if (parities[i] !== parities[i - 1]) alt += 1;
@@ -91,17 +181,17 @@ export function buildFeatureVectorAt(
     features.push(streakLength(parities) / 10, alt / Math.max(1, parities.length - 1));
     names.push('parity_streak_norm', 'alternation_rate');
 
-    const recentCount = Math.min(3, digits.length);
-    for (let lag = 0; lag < recentCount; lag++) {
-      pushOneHotDigit(features, names, digits[digits.length - 1 - lag], `recent_lag${lag}`);
-    }
+    pushOneHotDigit(features, names, digits[digits.length - 1], 'curr');
   } else if (spec.family === ContractFamily.MATCHES_DIFFERS) {
     const target = spec.targetDigit;
-    const matchFlags = digits.map((d) => (d === target ? 1 : 0));
+    const compactK = Math.min(10, digits.length);
+    const matchFlags = digits.slice(-compactK).map((d) => (d === target ? 1 : 0));
     for (let lag = 0; lag < matchFlags.length; lag++) {
       features.push(matchFlags[matchFlags.length - 1 - lag]);
       names.push(`lag${lag}_match_${target}`);
     }
+
+    const rates: Record<number, number> = {};
     for (const w of [10, 25, 50, 100]) {
       const subStart = Math.max(0, tIdx - w + 1);
       let matches = 0;
@@ -109,9 +199,12 @@ export function buildFeatureVectorAt(
       for (let j = subStart; j <= tIdx; j++) {
         if (ticks[j].lastDigit === target) matches += 1;
       }
-      features.push(matches / len);
-      names.push(`match_rate_${w}`);
+      const r = matches / len;
+      rates[w] = r;
+      features.push(r, matches / 10);
+      names.push(`match_rate_${w}`, `match_count10_${w}`);
     }
+
     let ticksSince = 0;
     let found = false;
     const minScan = Math.max(0, tIdx - 99);
@@ -122,42 +215,34 @@ export function buildFeatureVectorAt(
       }
       ticksSince += 1;
     }
-    features.push((found ? ticksSince : 100) / 100);
-    names.push('ticks_since_match_norm');
+    const elapsed = found ? ticksSince : 100;
+    features.push(elapsed / 100, Math.log1p(elapsed) / Math.log1p(100));
+    names.push('ticks_since_match_norm', 'ticks_since_match_log');
 
-    const distStart = Math.max(0, tIdx - 50 + 1);
-    const distLen = tIdx - distStart + 1;
-    const distCounts = new Array(10).fill(0);
-    for (let j = distStart; j <= tIdx; j++) {
-      distCounts[ticks[j].lastDigit] += 1;
-    }
-    for (let k = 0; k < 10; k++) {
-      features.push(distCounts[k] / distLen);
-      names.push(`dist50_d${k}`);
-    }
+    features.push(rates[10] - rates[100], spec.side === ContractSide.MATCH ? 1 : 0);
+    names.push('match_shift_10_100', 'is_rare_match_side');
     pushOneHotDigit(features, names, digits[digits.length - 1], 'curr');
   } else if (spec.family === ContractFamily.RISE_FALL) {
     const trailStart = Math.max(1, tIdx - Math.max(50, spec.lookback) + 1);
     const trailDeltas: number[] = [];
-    for (let j = trailStart; j <= tIdx; j++) {
-      trailDeltas.push(ticks[j].delta);
-    }
+    for (let j = trailStart; j <= tIdx; j++) trailDeltas.push(ticks[j].delta);
     const mean = trailDeltas.reduce((a, b) => a + b, 0) / Math.max(1, trailDeltas.length);
     const variance =
-      trailDeltas.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) /
-      Math.max(1, trailDeltas.length);
+      trailDeltas.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) / Math.max(1, trailDeltas.length);
     const std = Math.sqrt(variance);
     const scale = std > 1e-9 ? std : Math.pow(10, -spec.pipSize);
 
-    for (let lag = 0; lag < window.length; lag++) {
-      const dz = window[window.length - 1 - lag].delta / scale;
-      features.push(Math.max(-5, Math.min(5, dz)));
-      names.push(`lag${lag}_zdelta`);
+    const compactK = Math.min(10, window.length);
+    const recentWin = window.slice(-compactK);
+    for (let lag = 0; lag < recentWin.length; lag++) {
+      const tk = recentWin[recentWin.length - 1 - lag];
+      const dz = Math.max(-5, Math.min(5, tk.delta / scale));
+      const ret = Math.max(-0.05, Math.min(0.05, tk.delta / Math.max(1e-6, tk.quote))) * 1000;
+      features.push(dz, ret, tk.direction);
+      names.push(`lag${lag}_zdelta`, `lag${lag}_bps_ret`, `lag${lag}_dir`);
     }
-    for (let lag = 0; lag < window.length; lag++) {
-      features.push(window[window.length - 1 - lag].direction);
-      names.push(`lag${lag}_dir`);
-    }
+
+    const upRatios: Record<number, number> = {};
     for (const w of [5, 10, 25, 50]) {
       const subStart = Math.max(1, tIdx - w + 1);
       const len = Math.max(1, tIdx - subStart + 1);
@@ -165,19 +250,33 @@ export function buildFeatureVectorAt(
       let dns = 0;
       let minQ = Infinity;
       let maxQ = -Infinity;
+      const subDeltas: number[] = [];
       for (let j = subStart; j <= tIdx; j++) {
         if (ticks[j].direction > 0) ups += 1;
         if (ticks[j].direction < 0) dns += 1;
         if (ticks[j].quote < minQ) minQ = ticks[j].quote;
         if (ticks[j].quote > maxQ) maxQ = ticks[j].quote;
+        subDeltas.push(ticks[j].delta);
       }
+      const dMean = subDeltas.reduce((a, b) => a + b, 0) / subDeltas.length;
+      const dVol =
+        Math.sqrt(subDeltas.reduce((a, b) => a + (b - dMean) * (b - dMean), 0) / subDeltas.length) / scale;
       const rng = Math.max(0, Math.min(20, (maxQ - minQ) / scale));
-      features.push(ups / len, dns / len, rng);
-      names.push(`up_ratio_${w}`, `dn_ratio_${w}`, `range_${w}`);
+      const ur = ups / len;
+      upRatios[w] = ur;
+      features.push(ur, dns / len, Math.min(5, dVol), rng);
+      names.push(`up_ratio_${w}`, `dn_ratio_${w}`, `vol_${w}`, `range_${w}`);
     }
-    const lastD = digits[digits.length - 1];
-    features.push(lastD / 9, lastD % 2 === 0 ? 1 : 0);
-    names.push('last_digit_norm', 'last_digit_even');
+
+    const acWindow: number[] = [];
+    for (let j = Math.max(1, tIdx - 39); j <= tIdx; j++) acWindow.push(ticks[j].delta);
+    features.push(
+      causalLagAutocorr(acWindow, 1),
+      causalLagAutocorr(acWindow, 2),
+      upRatios[5] - upRatios[25],
+      streakLength(recentWin.map((tk) => (tk.direction > 0 ? 1 : 0))) / 10
+    );
+    names.push('ret_autocorr_lag1', 'ret_autocorr_lag2', 'up_shift_5_25', 'move_streak_norm');
   }
 
   return { features: Float64Array.from(features), names };

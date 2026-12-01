@@ -5,21 +5,52 @@ from typing import Literal, Sequence
 import numpy as np
 
 from deriv_quant_lab.contracts import ContractSpec, TickRecord, decide_signal
-from deriv_quant_lab.features import build_dataset
+from deriv_quant_lab.features import ContractFeatureProfile, build_dataset, describe_contract_profile
 from deriv_quant_lab.model import (
     EmpiricalBaseRateBaseline,
     EvaluationReport,
     Lag1MarkovBaseline,
     ManualMLP,
-    binary_log_loss,
-    brier_score,
     evaluate_predictions,
-    expected_calibration_error,
 )
 
 
 @dataclass(frozen=True)
+class BaselineGateResult:
+    passed: bool
+    folds_beating_both_log_loss: int
+    folds_beating_both_brier: int
+    total_folds: int
+    mlp_log_loss: float
+    markov_log_loss: float
+    base_rate_log_loss: float
+    mlp_brier: float
+    markov_brier: float
+    base_rate_brier: float
+    reason: str
+
+
+@dataclass(frozen=True)
+class FoldMetric:
+    fold_index: int
+    test_samples: int
+    mlp_log_loss: float
+    markov_log_loss: float
+    base_log_loss: float
+    mlp_brier: float
+    markov_brier: float
+    base_brier: float
+    mlp_ece: float
+    markov_ece: float
+    base_ece: float
+    mlp_trades: int
+    mlp_pnl: float
+    cum_mlp_pnl: float
+
+
+@dataclass(frozen=True)
 class ThresholdSweepRow:
+    """Descriptive sensitivity diagnostic only (never used for hyperparameter selection)."""
     min_edge: float
     n_trades: int
     trade_rate: float
@@ -32,11 +63,13 @@ class ThresholdSweepRow:
 class WalkForwardSummary:
     n_folds: int
     total_test_samples: int
+    feature_profile: ContractFeatureProfile
     mlp_report: EvaluationReport
     markov_report: EvaluationReport
     base_rate_report: EvaluationReport
+    baseline_gate: BaselineGateResult
+    folds: list[FoldMetric]
     threshold_sweep: list[ThresholdSweepRow]
-    has_out_of_sample_skill: bool
 
 
 def chronological_split(
@@ -64,6 +97,84 @@ def chronological_split(
     )
 
 
+def evaluate_baseline_gate(
+    mlp_report: EvaluationReport,
+    markov_report: EvaluationReport,
+    base_rate_report: EvaluationReport,
+    folds: Sequence[FoldMetric],
+) -> BaselineGateResult:
+    """
+    Formal walk-forward baseline gate:
+      ManualMLP must beat BOTH EmpiricalBaseRateBaseline and Lag1MarkovBaseline
+      on aggregate out-of-sample log-loss AND Brier score, AND beat both baselines
+      on log-loss and Brier in a strict majority of walk-forward folds.
+    """
+    total_folds = len(folds)
+    if total_folds == 0:
+        return BaselineGateResult(
+            passed=False,
+            folds_beating_both_log_loss=0,
+            folds_beating_both_brier=0,
+            total_folds=0,
+            mlp_log_loss=mlp_report.log_loss,
+            markov_log_loss=markov_report.log_loss,
+            base_rate_log_loss=base_rate_report.log_loss,
+            mlp_brier=mlp_report.brier_score,
+            markov_brier=markov_report.brier_score,
+            base_rate_brier=base_rate_report.brier_score,
+            reason="Zero walk-forward folds evaluated; locked to OBSERVE_ONLY.",
+        )
+
+    ll_fold_wins = sum(
+        1 for f in folds if f.mlp_log_loss < min(f.markov_log_loss, f.base_log_loss)
+    )
+    bs_fold_wins = sum(
+        1 for f in folds if f.mlp_brier < min(f.markov_brier, f.base_brier)
+    )
+
+    agg_ll_ok = mlp_report.log_loss < min(markov_report.log_loss, base_rate_report.log_loss)
+    agg_bs_ok = mlp_report.brier_score < min(markov_report.brier_score, base_rate_report.brier_score)
+    maj_ll_ok = ll_fold_wins > (total_folds / 2.0)
+    maj_bs_ok = bs_fold_wins > (total_folds / 2.0)
+
+    passed = agg_ll_ok and agg_bs_ok and maj_ll_ok and maj_bs_ok
+    if passed:
+        reason = (
+            f"PASSED: MLP beats Base Rate and Lag-1 Markov on aggregate LL "
+            f"({mlp_report.log_loss:.5f} < {min(markov_report.log_loss, base_rate_report.log_loss):.5f}), "
+            f"Brier ({mlp_report.brier_score:.5f}), and majority of folds ({ll_fold_wins}/{total_folds} LL, {bs_fold_wins}/{total_folds} Brier)."
+        )
+    else:
+        failures: list[str] = []
+        if not agg_ll_ok:
+            failures.append(
+                f"agg log-loss {mlp_report.log_loss:.5f} >= best baseline {min(markov_report.log_loss, base_rate_report.log_loss):.5f}"
+            )
+        if not agg_bs_ok:
+            failures.append(
+                f"agg Brier {mlp_report.brier_score:.5f} >= best baseline {min(markov_report.brier_score, base_rate_report.brier_score):.5f}"
+            )
+        if not maj_ll_ok:
+            failures.append(f"LL fold wins {ll_fold_wins}/{total_folds} <= 50%")
+        if not maj_bs_ok:
+            failures.append(f"Brier fold wins {bs_fold_wins}/{total_folds} <= 50%")
+        reason = "FAILED (locked to OBSERVE_ONLY): " + "; ".join(failures)
+
+    return BaselineGateResult(
+        passed=passed,
+        folds_beating_both_log_loss=ll_fold_wins,
+        folds_beating_both_brier=bs_fold_wins,
+        total_folds=total_folds,
+        mlp_log_loss=mlp_report.log_loss,
+        markov_log_loss=markov_report.log_loss,
+        base_rate_log_loss=base_rate_report.log_loss,
+        mlp_brier=mlp_report.brier_score,
+        markov_brier=markov_report.brier_score,
+        base_rate_brier=base_rate_report.brier_score,
+        reason=reason,
+    )
+
+
 def run_walk_forward(
     ticks: Sequence[TickRecord],
     spec: ContractSpec,
@@ -72,13 +183,15 @@ def run_walk_forward(
     val_window: int = 200,
     test_window: int = 200,
     expanding: bool = False,
-    min_edges: Sequence[float] = (0.0, 0.01, 0.02, 0.03, 0.05),
-    safety_buffer: float = 0.005,
+    min_edges: Sequence[float] = (0.0, 0.005, 0.01, 0.02, 0.03),
+    active_min_edge: float = 0.01,
+    safety_buffer: float = 0.0,
     min_ev: float = 0.0,
-    hidden_dims: Sequence[int] = (32, 16),
+    hidden_dims: Sequence[int] = (24, 12),
     seed: int = 42,
 ) -> WalkForwardSummary:
-    X, y, _, t_indices = build_dataset(ticks, spec)
+    X, y, feature_names, t_indices = build_dataset(ticks, spec)
+    profile = describe_contract_profile(spec, len(feature_names))
     n = len(X)
     min_needed = train_window + val_window + test_window
     if n < min_needed:
@@ -88,10 +201,11 @@ def run_walk_forward(
     all_p_mlp: list[np.ndarray] = []
     all_p_markov: list[np.ndarray] = []
     all_p_base: list[np.ndarray] = []
+    folds: list[FoldMetric] = []
 
-    fold_start = 0
     cursor = train_window + val_window
     fold_idx = 0
+    cum_pnl = 0.0
 
     while cursor < n:
         test_end = min(n, cursor + test_window)
@@ -123,6 +237,30 @@ def run_walk_forward(
         markov = Lag1MarkovBaseline(spec).fit(ticks, idx_tr, y_tr)
         p_markov = markov.predict_proba(ticks, idx_te)
 
+        f_mlp = evaluate_predictions(y_te, p_mlp, payout, active_min_edge, safety_buffer, min_ev, gate_passed=True)
+        f_mk = evaluate_predictions(y_te, p_markov, payout, active_min_edge, safety_buffer, min_ev, gate_passed=True)
+        f_bs = evaluate_predictions(y_te, p_base, payout, active_min_edge, safety_buffer, min_ev, gate_passed=True)
+        cum_pnl += f_mlp.realized_pnl
+
+        folds.append(
+            FoldMetric(
+                fold_index=fold_idx + 1,
+                test_samples=len(y_te),
+                mlp_log_loss=f_mlp.log_loss,
+                markov_log_loss=f_mk.log_loss,
+                base_log_loss=f_bs.log_loss,
+                mlp_brier=f_mlp.brier_score,
+                markov_brier=f_mk.brier_score,
+                base_brier=f_bs.brier_score,
+                mlp_ece=f_mlp.ece,
+                markov_ece=f_mk.ece,
+                base_ece=f_bs.ece,
+                mlp_trades=f_mlp.n_trades,
+                mlp_pnl=f_mlp.realized_pnl,
+                cum_mlp_pnl=cum_pnl,
+            )
+        )
+
         all_y_true.append(y_te)
         all_p_mlp.append(p_mlp)
         all_p_markov.append(p_markov)
@@ -132,21 +270,25 @@ def run_walk_forward(
         fold_idx += 1
         if test_end == n:
             break
-        fold_start += test_window
 
     y_cat = np.concatenate(all_y_true)
     p_mlp_cat = np.concatenate(all_p_mlp)
     p_markov_cat = np.concatenate(all_p_markov)
     p_base_cat = np.concatenate(all_p_base)
 
-    default_edge = min_edges[1] if len(min_edges) > 1 else min_edges[0]
-    mlp_rep = evaluate_predictions(y_cat, p_mlp_cat, payout, default_edge, safety_buffer, min_ev)
-    markov_rep = evaluate_predictions(y_cat, p_markov_cat, payout, default_edge, safety_buffer, min_ev)
-    base_rep = evaluate_predictions(y_cat, p_base_cat, payout, default_edge, safety_buffer, min_ev)
+    # First evaluate calibration metrics & compute formal baseline gate
+    raw_mlp_rep = evaluate_predictions(y_cat, p_mlp_cat, payout, active_min_edge, safety_buffer, min_ev, gate_passed=True)
+    markov_rep = evaluate_predictions(y_cat, p_markov_cat, payout, active_min_edge, safety_buffer, min_ev, gate_passed=True)
+    base_rep = evaluate_predictions(y_cat, p_base_cat, payout, active_min_edge, safety_buffer, min_ev, gate_passed=True)
 
+    gate = evaluate_baseline_gate(raw_mlp_rep, markov_rep, base_rep, folds)
+    # Apply gate lock to realized backtest report (0 trades if gate FAILED)
+    mlp_rep = evaluate_predictions(y_cat, p_mlp_cat, payout, active_min_edge, safety_buffer, min_ev, gate_passed=gate.passed)
+
+    # Descriptive threshold sensitivity sweep (never used to select parameters or bypass gate)
     sweep: list[ThresholdSweepRow] = []
     for me in min_edges:
-        rep = evaluate_predictions(y_cat, p_mlp_cat, payout, me, safety_buffer, min_ev)
+        rep = evaluate_predictions(y_cat, p_mlp_cat, payout, me, safety_buffer, min_ev, gate_passed=True)
         sweep.append(
             ThresholdSweepRow(
                 min_edge=me,
@@ -158,25 +300,21 @@ def run_walk_forward(
             )
         )
 
-    # Genuine OOS skill requires beating BOTH empirical base rate and lag-1 Markov on log-loss & Brier
-    beats_baselines = (
-        mlp_rep.log_loss < min(base_rep.log_loss, markov_rep.log_loss)
-        and mlp_rep.brier_score < min(base_rep.brier_score, markov_rep.brier_score)
-    )
-
     return WalkForwardSummary(
         n_folds=fold_idx,
         total_test_samples=len(y_cat),
+        feature_profile=profile,
         mlp_report=mlp_rep,
         markov_report=markov_rep,
         base_rate_report=base_rep,
+        baseline_gate=gate,
+        folds=folds,
         threshold_sweep=sweep,
-        has_out_of_sample_skill=beats_baselines,
     )
 
 
 # ---------------------------------------------------------------------------
-# Staking & Risk Guardrail Module (Isolated from Probability Estimation)
+# Staking & Risk Guardrail Module (Offline Simulation Isolated from Live Loop)
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -196,17 +334,17 @@ def simulate_staking_path(
     start_bankroll: float = 100.0,
     target_bankroll: float = 120.0,
     base_stake: float = 1.0,
-    mode: Literal["flat", "fractional_kelly", "isolated_martingale"] = "flat",
+    mode: Literal["flat_unit", "fractional_kelly", "isolated_martingale"] = "flat_unit",
     kelly_fraction: float = 0.25,
-    max_risk_pct: float = 0.05,
+    max_risk_pct: float = 0.02,
     martingale_mult: float = 2.0,
     min_edge: float = 0.01,
-    safety_buffer: float = 0.005,
+    safety_buffer: float = 0.0,
 ) -> StakingOutcome:
     """
     Simulate bankroll trajectory with explicit HIT / BUST / TIMEOUT accounting.
-    Note: Unbounded progressions are explicitly isolated here for risk analysis and
-    disallowed in live signal loops.
+    Note: `isolated_martingale` is strictly confined to offline simulation research
+    and disabled in live/paper scoring engines.
     """
     bankroll = float(start_bankroll)
     peak = bankroll
@@ -221,11 +359,18 @@ def simulate_staking_path(
         if bankroll < base_stake:
             return StakingOutcome(mode, "BUST", steps, bankroll, max_dd, peak_stake)
 
-        sig = decide_signal(p_hat, payout, min_edge=min_edge, safety_buffer=safety_buffer, min_ev=0.0)
+        sig = decide_signal(
+            p_hat,
+            payout,
+            min_edge=min_edge,
+            min_ev=0.0,
+            gate_passed=True,
+            safety_buffer=safety_buffer,
+        )
         if sig.action != "TRADE":
             continue
 
-        if mode == "flat":
+        if mode == "flat_unit":
             stake = min(base_stake, bankroll)
         elif mode == "fractional_kelly":
             b = payout - 1.0
@@ -292,7 +437,7 @@ def exact_markov_dp_streak_probs(
     if base_stake <= 0.0 or start_bankroll <= 0.0 or target_bankroll <= start_bankroll:
         raise ValueError("Invalid bankroll/stake bounds")
 
-    scale = 100  # cent discretization
+    scale = 100
     start_c = int(round(start_bankroll * scale))
     target_c = int(round(target_bankroll * scale))
     base_c = int(round(base_stake * scale))
@@ -316,7 +461,6 @@ def exact_markov_dp_streak_probs(
                 exp_terminal_bankroll += prob * (bank_c / scale)
                 continue
 
-            # Win transition
             win_gain = int(round(stake_c * net_mult))
             win_bank = bank_c + win_gain
             pw = prob * p_win
@@ -328,7 +472,6 @@ def exact_markov_dp_streak_probs(
                 key = (win_bank, 0)
                 next_dist[key] = next_dist.get(key, 0.0) + pw
 
-            # Loss transition
             lose_bank = bank_c - stake_c
             pl = prob * (1.0 - p_win)
             next_streak = streak + 1

@@ -16,6 +16,21 @@ export enum ContractSide {
   FALL = 'PUT',
 }
 
+export type HoldReason =
+  | 'none'
+  | 'gate_failed'
+  | 'below_min_edge'
+  | 'below_min_ev'
+  | 'stale_quote'
+  | 'killed';
+
+export type RolloutStage =
+  | 'STAGE_1_WALKFORWARD'
+  | 'STAGE_2_LIVE_OBSERVE'
+  | 'STAGE_3_MICRO_PILOT';
+
+export type LiveSizingMode = 'flat_unit' | 'fractional_kelly';
+
 export interface ContractSpec {
   family: ContractFamily;
   side: ContractSide;
@@ -48,11 +63,14 @@ export interface ProposalQuote {
 
 export interface SignalDecision {
   action: 'TRADE' | 'HOLD';
+  holdReason: HoldReason;
   predictedProb: number;
   breakEvenP: number;
+  netMultipleB: number;
   edge: number;
   expectedValue: number;
   requiredProb: number;
+  recommendedStake: number;
   reason: string;
 }
 
@@ -174,44 +192,148 @@ export function expectedValue(prob: number, payout: number, stake = 1.0): number
   if (payout <= 1.0) {
     throw new Error(`payout must be > 1.0, got ${payout}`);
   }
-  const netProfit = payout - 1.0;
-  return stake * (prob * netProfit - (1.0 - prob));
+  const b = payout - 1.0;
+  return stake * (prob * b - (1.0 - prob));
 }
 
-export function decideSignal(
+export function computePositionStake(
   prob: number,
   payout: number,
-  minEdge = 0.01,
-  safetyBuffer = 0.005,
-  minEv = 0.0
-): SignalDecision {
+  bankroll: number,
+  baseStake: number,
+  sizingMode: LiveSizingMode = 'flat_unit',
+  kellyFraction = 0.25,
+  maxStakeFraction = 0.02
+): number {
+  if (sizingMode === 'flat_unit') {
+    return Math.min(bankroll, baseStake);
+  }
+  const b = payout - 1.0;
+  if (b <= 0 || bankroll <= 0) return 0;
+  const fullKelly = (prob * b - (1.0 - prob)) / b;
+  if (fullKelly <= 0) return 0;
+  const frac = Math.min(maxStakeFraction, Math.max(0, kellyFraction * fullKelly));
+  return Math.round(Math.min(bankroll, bankroll * frac) * 10000) / 10000;
+}
+
+export interface SignalGateOptions {
+  prob: number;
+  payout: number;
+  minEdge?: number;
+  minEv?: number;
+  gatePassed?: boolean;
+  quoteAgeSec?: number;
+  maxQuoteAgeSec?: number;
+  safetyBuffer?: number;
+  killed?: boolean;
+  recommendedStake?: number;
+}
+
+export function decideSignal(opts: SignalGateOptions): SignalDecision {
+  const {
+    prob,
+    payout,
+    minEdge = 0.01,
+    minEv = 0.0,
+    gatePassed = true,
+    quoteAgeSec = 0.0,
+    maxQuoteAgeSec = 5.0,
+    safetyBuffer = 0.0,
+    killed = false,
+    recommendedStake = 1.0,
+  } = opts;
+
   const be = breakEvenProb(payout);
+  const b = payout - 1.0;
   const reqP = be + minEdge + safetyBuffer;
   const edge = prob - be;
   const ev = expectedValue(prob, payout, 1.0);
 
-  if (prob >= reqP && ev > minEv) {
+  if (killed) {
     return {
-      action: 'TRADE',
+      action: 'HOLD',
+      holdReason: 'killed',
       predictedProb: prob,
       breakEvenP: be,
+      netMultipleB: b,
       edge,
       expectedValue: ev,
       requiredProb: reqP,
-      reason: `p=${prob.toFixed(4)} >= ${reqP.toFixed(4)} and EV=${ev >= 0 ? '+' : ''}${ev.toFixed(4)}`,
+      recommendedStake: 0,
+      reason: 'Kill-switch active; trading halted',
     };
   }
 
-  const reasons: string[] = [];
-  if (prob < reqP) reasons.push(`p=${prob.toFixed(4)} < req ${reqP.toFixed(4)}`);
-  if (ev <= minEv) reasons.push(`EV=${ev >= 0 ? '+' : ''}${ev.toFixed(4)} <= ${minEv.toFixed(4)}`);
+  if (!gatePassed) {
+    return {
+      action: 'HOLD',
+      holdReason: 'gate_failed',
+      predictedProb: prob,
+      breakEvenP: be,
+      netMultipleB: b,
+      edge,
+      expectedValue: ev,
+      requiredProb: reqP,
+      recommendedStake: 0,
+      reason: 'Walk-forward baseline gate FAILED (OBSERVE_ONLY)',
+    };
+  }
+
+  if (quoteAgeSec > maxQuoteAgeSec) {
+    return {
+      action: 'HOLD',
+      holdReason: 'stale_quote',
+      predictedProb: prob,
+      breakEvenP: be,
+      netMultipleB: b,
+      edge,
+      expectedValue: ev,
+      requiredProb: reqP,
+      recommendedStake: 0,
+      reason: `Quote age ${quoteAgeSec.toFixed(2)}s > max ${maxQuoteAgeSec.toFixed(2)}s`,
+    };
+  }
+
+  if (prob <= reqP) {
+    return {
+      action: 'HOLD',
+      holdReason: 'below_min_edge',
+      predictedProb: prob,
+      breakEvenP: be,
+      netMultipleB: b,
+      edge,
+      expectedValue: ev,
+      requiredProb: reqP,
+      recommendedStake: 0,
+      reason: `p=${prob.toFixed(4)} <= req ${reqP.toFixed(4)}`,
+    };
+  }
+
+  if (ev <= minEv) {
+    return {
+      action: 'HOLD',
+      holdReason: 'below_min_ev',
+      predictedProb: prob,
+      breakEvenP: be,
+      netMultipleB: b,
+      edge,
+      expectedValue: ev,
+      requiredProb: reqP,
+      recommendedStake: 0,
+      reason: `EV=${ev >= 0 ? '+' : ''}${ev.toFixed(4)} <= min_ev ${minEv.toFixed(4)}`,
+    };
+  }
+
   return {
-    action: 'HOLD',
+    action: 'TRADE',
+    holdReason: 'none',
     predictedProb: prob,
     breakEvenP: be,
+    netMultipleB: b,
     edge,
     expectedValue: ev,
     requiredProb: reqP,
-    reason: reasons.join('; '),
+    recommendedStake,
+    reason: `Gate PASSED, p=${prob.toFixed(4)} > ${reqP.toFixed(4)}, EV=${ev >= 0 ? '+' : ''}${ev.toFixed(4)} > ${minEv.toFixed(4)}`,
   };
 }

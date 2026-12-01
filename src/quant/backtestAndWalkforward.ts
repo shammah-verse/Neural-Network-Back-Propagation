@@ -1,5 +1,5 @@
 import { ContractSpec, TickRecord, decideSignal } from './contracts';
-import { buildDataset } from './features';
+import { ContractFeatureProfile, buildDataset, describeContractProfile } from './features';
 import {
   EmpiricalBaseRateBaseline,
   EvaluationReport,
@@ -7,6 +7,20 @@ import {
   ManualMLP,
   evaluatePredictions,
 } from './model';
+
+export interface BaselineGateResult {
+  passed: boolean;
+  foldsBeatingBothLogLoss: number;
+  foldsBeatingBothBrier: number;
+  totalFolds: number;
+  mlpLogLoss: number;
+  markovLogLoss: number;
+  baseRateLogLoss: number;
+  mlpBrier: number;
+  markovBrier: number;
+  baseRateBrier: number;
+  reason: string;
+}
 
 export interface ThresholdSweepRow {
   minEdge: number;
@@ -23,6 +37,12 @@ export interface FoldMetric {
   mlpLogLoss: number;
   markovLogLoss: number;
   baseLogLoss: number;
+  mlpBrier: number;
+  markovBrier: number;
+  baseBrier: number;
+  mlpEce: number;
+  markovEce: number;
+  baseEce: number;
   mlpTrades: number;
   mlpPnl: number;
   cumMlpPnl: number;
@@ -31,12 +51,13 @@ export interface FoldMetric {
 export interface WalkForwardSummary {
   nFolds: number;
   totalTestSamples: number;
+  featureProfile: ContractFeatureProfile;
   mlpReport: EvaluationReport;
   markovReport: EvaluationReport;
   baseRateReport: EvaluationReport;
+  baselineGate: BaselineGateResult;
   thresholdSweep: ThresholdSweepRow[];
   folds: FoldMetric[];
-  hasOutOfSampleSkill: boolean;
   lastTrainLoss: number[];
   lastValLoss: number[];
 }
@@ -58,6 +79,77 @@ export function chronologicalSplit(
     train: { X: X.slice(0, trEnd), y: y.slice(0, trEnd), idx: tIndices.slice(0, trEnd) },
     val: { X: X.slice(trEnd, valEnd), y: y.slice(trEnd, valEnd), idx: tIndices.slice(trEnd, valEnd) },
     test: { X: X.slice(valEnd), y: y.slice(valEnd), idx: tIndices.slice(valEnd) },
+  };
+}
+
+export function evaluateBaselineGate(
+  mlpReport: EvaluationReport,
+  markovReport: EvaluationReport,
+  baseRateReport: EvaluationReport,
+  folds: readonly FoldMetric[]
+): BaselineGateResult {
+  const totalFolds = folds.length;
+  if (totalFolds === 0) {
+    return {
+      passed: false,
+      foldsBeatingBothLogLoss: 0,
+      foldsBeatingBothBrier: 0,
+      totalFolds: 0,
+      mlpLogLoss: mlpReport.logLoss,
+      markovLogLoss: markovReport.logLoss,
+      baseRateLogLoss: baseRateReport.logLoss,
+      mlpBrier: mlpReport.brierScore,
+      markovBrier: markovReport.brierScore,
+      baseRateBrier: baseRateReport.brierScore,
+      reason: 'Zero walk-forward folds evaluated; locked to OBSERVE_ONLY.',
+    };
+  }
+
+  let llWins = 0;
+  let bsWins = 0;
+  for (const f of folds) {
+    if (f.mlpLogLoss < Math.min(f.markovLogLoss, f.baseLogLoss)) llWins += 1;
+    if (f.mlpBrier < Math.min(f.markovBrier, f.baseBrier)) bsWins += 1;
+  }
+
+  const aggLlOk = mlpReport.logLoss < Math.min(markovReport.logLoss, baseRateReport.logLoss);
+  const aggBsOk = mlpReport.brierScore < Math.min(markovReport.brierScore, baseRateReport.brierScore);
+  const majLlOk = llWins > totalFolds / 2;
+  const majBsOk = bsWins > totalFolds / 2;
+  const passed = aggLlOk && aggBsOk && majLlOk && majBsOk;
+
+  let reason: string;
+  if (passed) {
+    reason = `PASSED: MLP beats Base Rate and Lag-1 Markov on aggregate LL (${mlpReport.logLoss.toFixed(5)}), Brier (${mlpReport.brierScore.toFixed(5)}), and majority of folds (${llWins}/${totalFolds} LL, ${bsWins}/${totalFolds} Brier).`;
+  } else {
+    const failures: string[] = [];
+    if (!aggLlOk) {
+      failures.push(
+        `agg log-loss ${mlpReport.logLoss.toFixed(5)} >= best baseline ${Math.min(markovReport.logLoss, baseRateReport.logLoss).toFixed(5)}`
+      );
+    }
+    if (!aggBsOk) {
+      failures.push(
+        `agg Brier ${mlpReport.brierScore.toFixed(5)} >= best baseline ${Math.min(markovReport.brierScore, baseRateReport.brierScore).toFixed(5)}`
+      );
+    }
+    if (!majLlOk) failures.push(`LL fold wins ${llWins}/${totalFolds} <= 50%`);
+    if (!majBsOk) failures.push(`Brier fold wins ${bsWins}/${totalFolds} <= 50%`);
+    reason = `FAILED (OBSERVE_ONLY): ${failures.join('; ')}`;
+  }
+
+  return {
+    passed,
+    foldsBeatingBothLogLoss: llWins,
+    foldsBeatingBothBrier: bsWins,
+    totalFolds,
+    mlpLogLoss: mlpReport.logLoss,
+    markovLogLoss: markovReport.logLoss,
+    baseRateLogLoss: baseRateReport.logLoss,
+    mlpBrier: mlpReport.brierScore,
+    markovBrier: markovReport.brierScore,
+    baseRateBrier: baseRateReport.brierScore,
+    reason,
   };
 }
 
@@ -83,15 +175,16 @@ export function runWalkForward(
     valWindow = 150,
     testWindow = 150,
     expanding = false,
-    minEdges = [0.0, 0.005, 0.01, 0.02, 0.03, 0.05],
+    minEdges = [0.0, 0.005, 0.01, 0.02, 0.03],
     activeMinEdge = 0.01,
-    safetyBuffer = 0.005,
+    safetyBuffer = 0.0,
     minEv = 0.0,
     hiddenDims = [24, 12],
     seed = 42,
   } = options;
 
-  const { X, y, tickIndices } = buildDataset(ticks, spec);
+  const { X, y, featureNames, tickIndices } = buildDataset(ticks, spec);
+  const featureProfile = describeContractProfile(spec, featureNames.length);
   const n = X.length;
   const minNeeded = trainWindow + valWindow + testWindow;
   if (n < minNeeded) {
@@ -138,9 +231,9 @@ export function runWalkForward(
     const markov = new Lag1MarkovBaseline(spec).fit(ticks, idxTr, yTr);
     const pMarkov = markov.predictProba(ticks, idxTe);
 
-    const fMlpRep = evaluatePredictions(yTe, pMlp, payout, activeMinEdge, safetyBuffer, minEv);
-    const fMkRep = evaluatePredictions(yTe, pMarkov, payout, activeMinEdge, safetyBuffer, minEv);
-    const fBsRep = evaluatePredictions(yTe, pBase, payout, activeMinEdge, safetyBuffer, minEv);
+    const fMlpRep = evaluatePredictions(yTe, pMlp, payout, activeMinEdge, safetyBuffer, minEv, true);
+    const fMkRep = evaluatePredictions(yTe, pMarkov, payout, activeMinEdge, safetyBuffer, minEv, true);
+    const fBsRep = evaluatePredictions(yTe, pBase, payout, activeMinEdge, safetyBuffer, minEv, true);
     cumPnl += fMlpRep.realizedPnl;
 
     folds.push({
@@ -149,6 +242,12 @@ export function runWalkForward(
       mlpLogLoss: fMlpRep.logLoss,
       markovLogLoss: fMkRep.logLoss,
       baseLogLoss: fBsRep.logLoss,
+      mlpBrier: fMlpRep.brierScore,
+      markovBrier: fMkRep.brierScore,
+      baseBrier: fBsRep.brierScore,
+      mlpEce: fMlpRep.ece,
+      markovEce: fMkRep.ece,
+      baseEce: fBsRep.ece,
       mlpTrades: fMlpRep.nTrades,
       mlpPnl: fMlpRep.realizedPnl,
       cumMlpPnl: cumPnl,
@@ -164,12 +263,24 @@ export function runWalkForward(
     if (testEnd === n) break;
   }
 
-  const mlpReport = evaluatePredictions(allYTrue, allPMlp, payout, activeMinEdge, safetyBuffer, minEv);
-  const markovReport = evaluatePredictions(allYTrue, allPMarkov, payout, activeMinEdge, safetyBuffer, minEv);
-  const baseRateReport = evaluatePredictions(allYTrue, allPBase, payout, activeMinEdge, safetyBuffer, minEv);
+  const rawMlpReport = evaluatePredictions(allYTrue, allPMlp, payout, activeMinEdge, safetyBuffer, minEv, true);
+  const markovReport = evaluatePredictions(allYTrue, allPMarkov, payout, activeMinEdge, safetyBuffer, minEv, true);
+  const baseRateReport = evaluatePredictions(allYTrue, allPBase, payout, activeMinEdge, safetyBuffer, minEv, true);
 
+  const baselineGate = evaluateBaselineGate(rawMlpReport, markovReport, baseRateReport, folds);
+  const mlpReport = evaluatePredictions(
+    allYTrue,
+    allPMlp,
+    payout,
+    activeMinEdge,
+    safetyBuffer,
+    minEv,
+    baselineGate.passed
+  );
+
+  // Descriptive threshold sensitivity only (never used for hyperparameter tuning or bypassing gate)
   const thresholdSweep: ThresholdSweepRow[] = minEdges.map((me) => {
-    const rep = evaluatePredictions(allYTrue, allPMlp, payout, me, safetyBuffer, minEv);
+    const rep = evaluatePredictions(allYTrue, allPMlp, payout, me, safetyBuffer, minEv, true);
     return {
       minEdge: me,
       nTrades: rep.nTrades,
@@ -180,25 +291,22 @@ export function runWalkForward(
     };
   });
 
-  const hasOutOfSampleSkill =
-    mlpReport.logLoss < Math.min(baseRateReport.logLoss, markovReport.logLoss) &&
-    mlpReport.brierScore < Math.min(baseRateReport.brierScore, markovReport.brierScore);
-
   return {
     nFolds: foldIdx,
     totalTestSamples: allYTrue.length,
+    featureProfile,
     mlpReport,
     markovReport,
     baseRateReport,
+    baselineGate,
     thresholdSweep,
     folds,
-    hasOutOfSampleSkill,
     lastTrainLoss,
     lastValLoss,
   };
 }
 
-export type StakingMode = 'flat' | 'fractional_kelly' | 'isolated_martingale';
+export type StakingMode = 'flat_unit' | 'fractional_kelly' | 'isolated_martingale';
 
 export interface StakingOutcome {
   mode: StakingMode;
@@ -230,12 +338,12 @@ export function simulateStakingPath(
     startBankroll = 100,
     targetBankroll = 120,
     baseStake = 1,
-    mode = 'flat',
+    mode = 'flat_unit',
     kellyFraction = 0.25,
-    maxRiskPct = 0.05,
+    maxRiskPct = 0.02,
     martingaleMult = 2.0,
     minEdge = 0.01,
-    safetyBuffer = 0.005,
+    safetyBuffer = 0.0,
   } = options;
 
   let bankroll = startBankroll;
@@ -254,11 +362,18 @@ export function simulateStakingPath(
       return { mode, status: 'BUST', steps, finalBankroll: bankroll, maxDrawdown, peakStake, equityCurve };
     }
 
-    const sig = decideSignal(probs[i], payout, minEdge, safetyBuffer, 0.0);
+    const sig = decideSignal({
+      prob: probs[i],
+      payout,
+      minEdge,
+      minEv: 0.0,
+      gatePassed: true,
+      safetyBuffer,
+    });
     if (sig.action !== 'TRADE') continue;
 
     let stake = baseStake;
-    if (mode === 'flat') {
+    if (mode === 'flat_unit') {
       stake = Math.min(baseStake, bankroll);
     } else if (mode === 'fractional_kelly') {
       const b = payout - 1.0;
