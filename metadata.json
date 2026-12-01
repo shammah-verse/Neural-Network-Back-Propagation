@@ -1,0 +1,6 @@
+{
+  "name": "Deriv Quant Lab",
+  "description": "Out-of-sample quantitative research, calibration diagnostics, and live tick-scoring engine for Deriv digital contracts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
