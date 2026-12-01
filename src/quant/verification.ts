@@ -9,7 +9,14 @@ import {
   extractLastDigit,
   normalizeTicks,
 } from './contracts';
-import { SimulatedTickGenerator } from './dataFeed';
+import {
+  DEFAULT_DERIV_WS_ENDPOINT,
+  FALLBACK_DERIV_WS_ENDPOINT,
+  SimulatedTickGenerator,
+  buildDerivWsUrl,
+  computeBackoffDelayMs,
+  describeWsCloseDiagnostic,
+} from './dataFeed';
 import { buildDataset, buildFeatureVectorAt } from './features';
 import { EvaluationReport, ManualMLP } from './model';
 import {
@@ -277,6 +284,38 @@ export function runQuantVerificationSuite(): VerificationResult[] {
     results.push({
       id: 'gate-ev-kelly-dp',
       name: 'Baseline Gate, EV/Latency Gating, Kelly Clamp & Kill-Switch',
+      passed: false,
+      detail: String(err),
+    });
+  }
+
+  // 4. WebSocket URL Normalization, Backoff Jitter & Handshake Diagnostics
+  try {
+    const primary = buildDerivWsUrl(DEFAULT_DERIV_WS_ENDPOINT, '1089');
+    const override = buildDerivWsUrl(`${FALLBACK_DERIV_WS_ENDPOINT}?app_id=old`, '9999');
+    const d0 = computeBackoffDelayMs(0, 800, 15000, 0.25, () => 0.0);
+    const d1 = computeBackoffDelayMs(0, 800, 15000, 0.25, () => 1.0);
+    const dMax = computeBackoffDelayMs(10, 800, 15000, 0.25, () => 1.0);
+    const diag520 = describeWsCloseDiagnostic(1006, '', true, primary.endpoint, primary.appId);
+    const wsOk =
+      primary.url === 'wss://ws.derivws.com/websockets/v3?app_id=1089' &&
+      override.url === 'wss://ws.binaryws.com/websockets/v3?app_id=9999' &&
+      d0 >= 200 &&
+      d0 < d1 &&
+      dMax <= 15000 &&
+      diag520.summary.includes('1006') &&
+      diag520.hint.includes('520');
+
+    results.push({
+      id: 'ws-resilience',
+      name: 'WebSocket URL Config, Bounded Backoff & Handshake Diagnostics',
+      passed: wsOk,
+      detail: `primary=${primary.endpoint}, backoff=[${d0}ms..${dMax}ms], diag1006=ok`,
+    });
+  } catch (err) {
+    results.push({
+      id: 'ws-resilience',
+      name: 'WebSocket URL Config, Bounded Backoff & Handshake Diagnostics',
       passed: false,
       detail: String(err),
     });

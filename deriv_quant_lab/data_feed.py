@@ -5,7 +5,9 @@ import json
 import math
 import random
 import time
-from typing import AsyncIterator, Optional
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Callable, Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from deriv_quant_lab.contracts import (
     ContractSide,
@@ -22,6 +24,9 @@ try:
 except ImportError:  # pragma: no cover - surfaced clearly at runtime when live mode is used
     websockets = None  # type: ignore[assignment]
 
+
+DEFAULT_DERIV_WS_ENDPOINT = "wss://ws.derivws.com/websockets/v3"
+FALLBACK_DERIV_WS_ENDPOINT = "wss://ws.binaryws.com/websockets/v3"
 
 DEFAULT_PIP_SIZES = {
     "R_10": 3,
@@ -49,8 +54,187 @@ SIMULATED_REFERENCE_PAYOUTS = {
 }
 
 
+@dataclass(frozen=True)
+class WsConnectionState:
+    phase: str  # IDLE | CONNECTING | RECONNECTING | CONNECTED | ERROR
+    label: str
+    attempt: int
+    max_attempts: int
+    endpoint: str
+    app_id: str
+    url: str
+    status_code: Optional[int] = None
+    close_code: Optional[int] = None
+    detail: str = ""
+    next_retry_sec: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class WsPingResult:
+    ok: bool
+    url: str
+    endpoint: str
+    app_id: str
+    latency_ms: Optional[float]
+    attempts: int
+    status_code: Optional[int] = None
+    close_code: Optional[int] = None
+    detail: str = ""
+    hint: str = ""
+
+
 class DerivWebSocketError(RuntimeError):
     """Raised when Deriv WebSocket API returns an error or disconnects unexpectedly."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        endpoint: str = DEFAULT_DERIV_WS_ENDPOINT,
+        app_id: str = "1089",
+        status_code: Optional[int] = None,
+        close_code: Optional[int] = None,
+        hint: str = "",
+        attempts: int = 1,
+        max_attempts: int = 1,
+        is_retryable: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.endpoint = endpoint
+        self.app_id = app_id
+        self.status_code = status_code
+        self.close_code = close_code
+        self.hint = hint
+        self.attempts = attempts
+        self.max_attempts = max_attempts
+        self.is_retryable = is_retryable
+
+
+def build_deriv_ws_url(
+    endpoint: str = DEFAULT_DERIV_WS_ENDPOINT,
+    app_id: str = "1089",
+) -> tuple[str, str, str]:
+    """Normalize WebSocket URL and inject/replace app_id cleanly."""
+    clean_app_id = (app_id or "").strip() or "1089"
+    raw_endpoint = (endpoint or "").strip() or DEFAULT_DERIV_WS_ENDPOINT
+    parsed = urlparse(raw_endpoint)
+    if parsed.scheme not in {"wss", "ws"} or not parsed.netloc:
+        raise ValueError(
+            f"Invalid WebSocket URL '{raw_endpoint}'. Expected wss://host/path (e.g. {DEFAULT_DERIV_WS_ENDPOINT})."
+        )
+
+    query_pairs = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != "app_id"]
+    query_pairs.append(("app_id", clean_app_id))
+    full_url = urlunparse(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path or "/websockets/v3",
+            parsed.params,
+            urlencode(query_pairs),
+            "",
+        )
+    )
+    normalized_endpoint = urlunparse(
+        (parsed.scheme, parsed.netloc, (parsed.path or "/websockets/v3").rstrip("/") or "/", "", "", "")
+    )
+    return full_url, normalized_endpoint, clean_app_id
+
+
+def compute_backoff_delay(
+    attempt: int,
+    base_backoff: float = 1.0,
+    max_backoff: float = 30.0,
+    jitter_ratio: float = 0.25,
+    rng: Optional[random.Random] = None,
+) -> float:
+    """Compute bounded exponential backoff with symmetric jitter."""
+    safe_attempt = max(0, int(attempt))
+    exp = min(max_backoff, base_backoff * (2 ** safe_attempt))
+    rand_u = rng.random() if rng is not None else random.random()
+    jitter = (rand_u * 2.0 - 1.0) * jitter_ratio * exp
+    return round(max(0.1, min(max_backoff, exp + jitter)), 3)
+
+
+def classify_ws_exception(
+    exc: Exception,
+    endpoint: str,
+    app_id: str,
+) -> tuple[Optional[int], Optional[int], str, str, bool]:
+    """Extract HTTP handshake status code or WebSocket close code and actionable diagnostics."""
+    status_code: Optional[int] = getattr(exc, "status_code", None)
+    if status_code is None:
+        resp = getattr(exc, "response", None)
+        if resp is not None:
+            status_code = getattr(resp, "status_code", None)
+
+    close_code: Optional[int] = getattr(exc, "code", None)
+    close_reason: str = str(getattr(exc, "reason", "") or "")
+    if close_code is None:
+        rcvd = getattr(exc, "rcvd", None)
+        if rcvd is not None:
+            close_code = getattr(rcvd, "code", None)
+            close_reason = str(getattr(rcvd, "reason", "") or "")
+
+    if status_code is not None:
+        if 500 <= status_code < 600:
+            return (
+                int(status_code),
+                None,
+                f"Handshake rejected with HTTP {status_code} at {endpoint} [app_id={app_id}] ({exc}).",
+                (
+                    f"Upstream HTTP {status_code} (e.g. Cloudflare/origin 520 handshake failure). "
+                    f"Retrying with backoff; try --ws-url {FALLBACK_DERIV_WS_ENDPOINT} or verify --app-id."
+                ),
+                True,
+            )
+        if status_code in {401, 403, 404}:
+            return (
+                int(status_code),
+                None,
+                f"Handshake rejected with HTTP {status_code} at {endpoint} [app_id={app_id}] ({exc}).",
+                "Verify WebSocket endpoint path (/websockets/v3) and Deriv --app-id.",
+                False,
+            )
+        return (
+            int(status_code),
+            None,
+            f"Handshake failed with HTTP {status_code} at {endpoint} [app_id={app_id}] ({exc}).",
+            "Inspect upstream status code and endpoint configuration.",
+            True,
+        )
+
+    if close_code is not None:
+        reason_txt = f" ({close_reason})" if close_reason else ""
+        retryable = int(close_code) != 1008
+        return (
+            None,
+            int(close_code),
+            f"WebSocket closed with code {close_code}{reason_txt} at {endpoint} [app_id={app_id}].",
+            (
+                "Policy/protocol close; verify --ws-url and --app-id."
+                if not retryable
+                else "Unexpected socket closure; reconnecting with bounded exponential backoff."
+            ),
+            retryable,
+        )
+
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return (
+            None,
+            None,
+            f"WebSocket handshake/frame timed out at {endpoint} [app_id={app_id}].",
+            "Network/upstream timeout; retrying with backoff or switch endpoint.",
+            True,
+        )
+
+    return (
+        None,
+        None,
+        f"WebSocket transport error at {endpoint} [app_id={app_id}]: {exc}",
+        f"Check network access, DNS, or try --ws-url {FALLBACK_DERIV_WS_ENDPOINT}.",
+        True,
+    )
 
 
 class DerivWebSocketFeed:
@@ -59,59 +243,286 @@ class DerivWebSocketFeed:
     def __init__(
         self,
         app_id: str = "1089",
-        endpoint: str = "wss://ws.derivws.com/websockets/v3",
+        endpoint: str = DEFAULT_DERIV_WS_ENDPOINT,
         max_retries: int = 5,
         base_backoff: float = 1.0,
+        max_backoff: float = 30.0,
+        jitter_ratio: float = 0.25,
+        max_reconnect_attempts: int = 6,
+        connect_fn: Optional[Callable[..., Any]] = None,
+        on_state_change: Optional[Callable[[WsConnectionState], None]] = None,
+        rng: Optional[random.Random] = None,
     ) -> None:
-        if websockets is None:
+        if connect_fn is None and websockets is None:
             raise ImportError(
                 "The 'websockets' package is required for live Deriv WebSocket connections. "
                 "Install dependencies with `pip install -r deriv_quant_lab/requirements.txt` "
                 "or run explicitly with `--simulate`."
             )
-        self.app_id = app_id
-        self.url = f"{endpoint}?app_id={app_id}"
-        self.max_retries = max_retries
-        self.base_backoff = base_backoff
+        full_url, normalized_endpoint, clean_app_id = build_deriv_ws_url(endpoint, app_id)
+        self.app_id = clean_app_id
+        self.endpoint = normalized_endpoint
+        self.url = full_url
+        self.max_retries = max(1, int(max_retries))
+        self.base_backoff = float(base_backoff)
+        self.max_backoff = float(max_backoff)
+        self.jitter_ratio = float(jitter_ratio)
+        self.max_reconnect_attempts = max(1, int(max_reconnect_attempts))
+        self._connect_fn = connect_fn if connect_fn is not None else websockets.connect
+        self._on_state_change = on_state_change
+        self._rng = rng
         self._req_id = 0
+
+    def _emit_state(
+        self,
+        phase: str,
+        label: str,
+        attempt: int,
+        max_attempts: int,
+        *,
+        status_code: Optional[int] = None,
+        close_code: Optional[int] = None,
+        detail: str = "",
+        next_retry_sec: Optional[float] = None,
+    ) -> None:
+        if self._on_state_change is None:
+            return
+        self._on_state_change(
+            WsConnectionState(
+                phase=phase,
+                label=label,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                endpoint=self.endpoint,
+                app_id=self.app_id,
+                url=self.url,
+                status_code=status_code,
+                close_code=close_code,
+                detail=detail,
+                next_retry_sec=next_retry_sec,
+            )
+        )
 
     def _next_req_id(self) -> int:
         self._req_id += 1
         return self._req_id
 
-    async def _request(self, payload: dict) -> dict:
+    async def _request(self, payload: dict, timeout: float = 20.0) -> dict:
         req_id = self._next_req_id()
         body = {**payload, "req_id": req_id}
 
-        last_err: Optional[Exception] = None
+        last_err: Optional[DerivWebSocketError] = None
         for attempt in range(self.max_retries):
+            if attempt == 0:
+                self._emit_state("CONNECTING", "CONNECTING", 1, self.max_retries)
             try:
-                async with websockets.connect(self.url, ping_interval=20, ping_timeout=20) as ws:
+                async with self._connect_fn(self.url, ping_interval=20, ping_timeout=20) as ws:
                     await ws.send(json.dumps(body))
                     while True:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=20.0)
+                        raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
                         msg = json.loads(raw)
                         if msg.get("req_id") != req_id:
                             continue
                         if "error" in msg:
                             err = msg["error"]
-                            code = err.get("code", "UnknownError")
-                            message = err.get("message", "Unknown Deriv API error")
-                            if code in {"RateLimit", "Busy"} and attempt < self.max_retries - 1:
-                                delay = self.base_backoff * (2 ** attempt)
+                            code = str(err.get("code", "UnknownError"))
+                            message = str(err.get("message", "Unknown Deriv API error"))
+                            retryable = code in {"RateLimit", "Busy"}
+                            api_err = DerivWebSocketError(
+                                f"[{code}] {message}",
+                                endpoint=self.endpoint,
+                                app_id=self.app_id,
+                                hint=(
+                                    "Verify Deriv --app-id is valid."
+                                    if code == "InvalidAppID"
+                                    else ""
+                                ),
+                                attempts=attempt + 1,
+                                max_attempts=self.max_retries,
+                                is_retryable=retryable,
+                            )
+                            if retryable and attempt < self.max_retries - 1:
+                                last_err = api_err
+                                delay = compute_backoff_delay(
+                                    attempt,
+                                    self.base_backoff,
+                                    self.max_backoff,
+                                    self.jitter_ratio,
+                                    self._rng,
+                                )
+                                self._emit_state(
+                                    "RECONNECTING",
+                                    f"RECONNECTING (attempt {attempt + 1}/{self.max_retries - 1})",
+                                    attempt + 1,
+                                    self.max_retries - 1,
+                                    detail=str(api_err),
+                                    next_retry_sec=delay,
+                                )
                                 await asyncio.sleep(delay)
                                 break
-                            raise DerivWebSocketError(f"[{code}] {message}")
+                            self._emit_state(
+                                "ERROR",
+                                "ERROR",
+                                attempt + 1,
+                                self.max_retries,
+                                detail=str(api_err),
+                            )
+                            raise api_err
+                        self._emit_state("CONNECTED", "CONNECTED", attempt + 1, self.max_retries)
                         return msg
             except DerivWebSocketError:
                 raise
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                last_err = exc
-                if attempt < self.max_retries - 1:
-                    await asyncio.sleep(self.base_backoff * (2 ** attempt))
+                status_code, close_code, summary, hint, retryable = classify_ws_exception(
+                    exc, self.endpoint, self.app_id
+                )
+                last_err = DerivWebSocketError(
+                    summary,
+                    endpoint=self.endpoint,
+                    app_id=self.app_id,
+                    status_code=status_code,
+                    close_code=close_code,
+                    hint=hint,
+                    attempts=attempt + 1,
+                    max_attempts=self.max_retries,
+                    is_retryable=retryable,
+                )
+                if retryable and attempt < self.max_retries - 1:
+                    delay = compute_backoff_delay(
+                        attempt,
+                        self.base_backoff,
+                        self.max_backoff,
+                        self.jitter_ratio,
+                        self._rng,
+                    )
+                    self._emit_state(
+                        "RECONNECTING",
+                        f"RECONNECTING (attempt {attempt + 1}/{self.max_retries - 1})",
+                        attempt + 1,
+                        self.max_retries - 1,
+                        status_code=status_code,
+                        close_code=close_code,
+                        detail=summary,
+                        next_retry_sec=delay,
+                    )
+                    await asyncio.sleep(delay)
                 else:
-                    raise DerivWebSocketError(f"Deriv WebSocket request failed: {exc}") from exc
-        raise DerivWebSocketError(f"Deriv WebSocket request exhausted retries: {last_err}")
+                    self._emit_state(
+                        "ERROR",
+                        "ERROR",
+                        attempt + 1,
+                        self.max_retries,
+                        status_code=status_code,
+                        close_code=close_code,
+                        detail=summary,
+                    )
+                    raise last_err from exc
+        assert last_err is not None
+        raise last_err
+
+    async def ping_check(self, timeout: float = 10.0) -> WsPingResult:
+        """Send a Deriv `ping` request and report exact handshake/close status or pong latency."""
+        t0 = time.perf_counter()
+        attempts_used = 0
+        req_id = self._next_req_id()
+        body = {"ping": 1, "req_id": req_id}
+
+        for attempt in range(self.max_retries):
+            attempts_used = attempt + 1
+            if attempt == 0:
+                self._emit_state("CONNECTING", "CONNECTING", 1, self.max_retries)
+            try:
+                async with self._connect_fn(self.url, ping_interval=20, ping_timeout=20) as ws:
+                    await ws.send(json.dumps(body))
+                    while True:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
+                        msg = json.loads(raw)
+                        if msg.get("req_id") != req_id:
+                            continue
+                        if "error" in msg:
+                            err = msg["error"]
+                            detail = f"[{err.get('code', 'Error')}] {err.get('message', 'API error')}"
+                            self._emit_state("ERROR", "ERROR", attempts_used, self.max_retries, detail=detail)
+                            return WsPingResult(
+                                ok=False,
+                                url=self.url,
+                                endpoint=self.endpoint,
+                                app_id=self.app_id,
+                                latency_ms=None,
+                                attempts=attempts_used,
+                                detail=detail,
+                                hint="Verify Deriv --app-id and WS endpoint.",
+                            )
+                        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                        self._emit_state("CONNECTED", "CONNECTED", attempts_used, self.max_retries)
+                        return WsPingResult(
+                            ok=True,
+                            url=self.url,
+                            endpoint=self.endpoint,
+                            app_id=self.app_id,
+                            latency_ms=latency_ms,
+                            attempts=attempts_used,
+                            detail=f"pong={msg.get('ping', 'pong')}",
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                status_code, close_code, summary, hint, retryable = classify_ws_exception(
+                    exc, self.endpoint, self.app_id
+                )
+                if retryable and attempt < self.max_retries - 1:
+                    delay = compute_backoff_delay(
+                        attempt,
+                        self.base_backoff,
+                        self.max_backoff,
+                        self.jitter_ratio,
+                        self._rng,
+                    )
+                    self._emit_state(
+                        "RECONNECTING",
+                        f"RECONNECTING (attempt {attempt + 1}/{self.max_retries - 1})",
+                        attempt + 1,
+                        self.max_retries - 1,
+                        status_code=status_code,
+                        close_code=close_code,
+                        detail=summary,
+                        next_retry_sec=delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                self._emit_state(
+                    "ERROR",
+                    "ERROR",
+                    attempts_used,
+                    self.max_retries,
+                    status_code=status_code,
+                    close_code=close_code,
+                    detail=summary,
+                )
+                return WsPingResult(
+                    ok=False,
+                    url=self.url,
+                    endpoint=self.endpoint,
+                    app_id=self.app_id,
+                    latency_ms=None,
+                    attempts=attempts_used,
+                    status_code=status_code,
+                    close_code=close_code,
+                    detail=summary,
+                    hint=hint,
+                )
+
+        return WsPingResult(
+            ok=False,
+            url=self.url,
+            endpoint=self.endpoint,
+            app_id=self.app_id,
+            latency_ms=None,
+            attempts=attempts_used,
+            detail=f"WebSocket ping failed at {self.url}",
+        )
 
     async def fetch_pip_size(self, symbol: str) -> int:
         msg = await self._request({"active_symbols": "brief", "product_type": "basic"})
@@ -122,7 +533,12 @@ class DerivWebSocketFeed:
                     return int(round(-math.log10(pip)))
         if symbol in DEFAULT_PIP_SIZES:
             return DEFAULT_PIP_SIZES[symbol]
-        raise DerivWebSocketError(f"Symbol {symbol} not found in Deriv active_symbols")
+        raise DerivWebSocketError(
+            f"Symbol {symbol} not found in Deriv active_symbols",
+            endpoint=self.endpoint,
+            app_id=self.app_id,
+            is_retryable=False,
+        )
 
     async def fetch_ticks_history(
         self,
@@ -199,7 +615,12 @@ class DerivWebSocketFeed:
         msg = await self._request(payload)
         prop = msg.get("proposal")
         if not prop:
-            raise DerivWebSocketError("Missing 'proposal' field in Deriv response")
+            raise DerivWebSocketError(
+                "Missing 'proposal' field in Deriv response",
+                endpoint=self.endpoint,
+                app_id=self.app_id,
+                is_retryable=False,
+            )
 
         payout = float(prop["payout"])
         ask_price = float(prop["ask_price"])
@@ -220,18 +641,29 @@ class DerivWebSocketFeed:
             pip_size = await self.fetch_pip_size(symbol)
 
         prev_quote: Optional[float] = None
-        backoff = self.base_backoff
+        consecutive_failures = 0
         while True:
+            if consecutive_failures == 0:
+                self._emit_state("CONNECTING", "CONNECTING", 1, self.max_reconnect_attempts)
             try:
-                async with websockets.connect(self.url, ping_interval=20, ping_timeout=20) as ws:
+                async with self._connect_fn(self.url, ping_interval=20, ping_timeout=20) as ws:
                     await ws.send(json.dumps({"ticks": symbol, "subscribe": 1}))
-                    backoff = self.base_backoff
+                    consecutive_failures = 0
+                    self._emit_state("CONNECTED", "CONNECTED", 0, self.max_reconnect_attempts)
                     while True:
                         raw = await asyncio.wait_for(ws.recv(), timeout=30.0)
                         msg = json.loads(raw)
                         if "error" in msg:
                             err = msg["error"]
-                            raise DerivWebSocketError(f"[{err.get('code')}] {err.get('message')}")
+                            code = str(err.get("code", "DerivError"))
+                            message = str(err.get("message", "Unknown Deriv API error"))
+                            retryable = code in {"RateLimit", "Busy"}
+                            raise DerivWebSocketError(
+                                f"[{code}] {message}",
+                                endpoint=self.endpoint,
+                                app_id=self.app_id,
+                                is_retryable=retryable,
+                            )
                         tick = msg.get("tick")
                         if not tick:
                             continue
@@ -257,9 +689,114 @@ class DerivWebSocketFeed:
                         )
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2.0, 30.0)
+            except DerivWebSocketError as exc:
+                if not exc.is_retryable:
+                    self._emit_state(
+                        "ERROR",
+                        "ERROR",
+                        consecutive_failures + 1,
+                        self.max_reconnect_attempts,
+                        status_code=exc.status_code,
+                        close_code=exc.close_code,
+                        detail=str(exc),
+                    )
+                    raise
+                consecutive_failures += 1
+                if consecutive_failures > self.max_reconnect_attempts:
+                    self._emit_state(
+                        "ERROR",
+                        "ERROR",
+                        self.max_reconnect_attempts,
+                        self.max_reconnect_attempts,
+                        detail=f"{exc} (exhausted {self.max_reconnect_attempts} reconnect attempts)",
+                    )
+                    raise DerivWebSocketError(
+                        f"{exc} (exhausted {self.max_reconnect_attempts}/{self.max_reconnect_attempts} reconnect attempts)",
+                        endpoint=self.endpoint,
+                        app_id=self.app_id,
+                        attempts=self.max_reconnect_attempts,
+                        max_attempts=self.max_reconnect_attempts,
+                        is_retryable=False,
+                    ) from exc
+                delay = compute_backoff_delay(
+                    consecutive_failures - 1,
+                    self.base_backoff,
+                    self.max_backoff,
+                    self.jitter_ratio,
+                    self._rng,
+                )
+                self._emit_state(
+                    "RECONNECTING",
+                    f"RECONNECTING (attempt {consecutive_failures}/{self.max_reconnect_attempts})",
+                    consecutive_failures,
+                    self.max_reconnect_attempts,
+                    detail=str(exc),
+                    next_retry_sec=delay,
+                )
+                await asyncio.sleep(delay)
+            except Exception as exc:
+                status_code, close_code, summary, hint, retryable = classify_ws_exception(
+                    exc, self.endpoint, self.app_id
+                )
+                if not retryable:
+                    self._emit_state(
+                        "ERROR",
+                        "ERROR",
+                        consecutive_failures + 1,
+                        self.max_reconnect_attempts,
+                        status_code=status_code,
+                        close_code=close_code,
+                        detail=summary,
+                    )
+                    raise DerivWebSocketError(
+                        summary,
+                        endpoint=self.endpoint,
+                        app_id=self.app_id,
+                        status_code=status_code,
+                        close_code=close_code,
+                        hint=hint,
+                        is_retryable=False,
+                    ) from exc
+                consecutive_failures += 1
+                if consecutive_failures > self.max_reconnect_attempts:
+                    self._emit_state(
+                        "ERROR",
+                        "ERROR",
+                        self.max_reconnect_attempts,
+                        self.max_reconnect_attempts,
+                        status_code=status_code,
+                        close_code=close_code,
+                        detail=f"{summary} (exhausted {self.max_reconnect_attempts} reconnect attempts)",
+                    )
+                    raise DerivWebSocketError(
+                        f"{summary} Exhausted {self.max_reconnect_attempts}/{self.max_reconnect_attempts} reconnect attempts.",
+                        endpoint=self.endpoint,
+                        app_id=self.app_id,
+                        status_code=status_code,
+                        close_code=close_code,
+                        hint=hint,
+                        attempts=self.max_reconnect_attempts,
+                        max_attempts=self.max_reconnect_attempts,
+                        is_retryable=False,
+                    ) from exc
+                delay = compute_backoff_delay(
+                    consecutive_failures - 1,
+                    self.base_backoff,
+                    self.max_backoff,
+                    self.jitter_ratio,
+                    self._rng,
+                )
+                self._emit_state(
+                    "RECONNECTING",
+                    f"RECONNECTING (attempt {consecutive_failures}/{self.max_reconnect_attempts})",
+                    consecutive_failures,
+                    self.max_reconnect_attempts,
+                    status_code=status_code,
+                    close_code=close_code,
+                    detail=summary,
+                    next_retry_sec=delay,
+                )
+                await asyncio.sleep(delay)
 
 
 class SimulatedTickFeed:

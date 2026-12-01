@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,9 +30,16 @@ from deriv_quant_lab.contracts import (
     extract_last_digit,
     normalize_ticks,
 )
-from deriv_quant_lab.data_feed import SimulatedTickFeed
+from deriv_quant_lab.data_feed import (
+    DEFAULT_DERIV_WS_ENDPOINT,
+    FALLBACK_DERIV_WS_ENDPOINT,
+    DerivWebSocketFeed,
+    SimulatedTickFeed,
+    build_deriv_ws_url,
+    compute_backoff_delay,
+)
 from deriv_quant_lab.features import build_dataset, build_feature_vector_at
-from deriv_quant_lab.live_engine import KillSwitchConfig, LiveQuantEngine
+from deriv_quant_lab.live_engine import KillSwitchConfig, LiveQuantEngine, run_ws_check
 from deriv_quant_lab.model import EvaluationReport, ManualMLP
 
 
@@ -236,6 +246,91 @@ class TestQuantLab(unittest.TestCase):
         # Exact DP conservation
         dp = exact_markov_dp_streak_probs(0.486, 1.953, 10.0, 13.0, 1.0, 12, 2.0)
         self.assertAlmostEqual(dp.p_hit + dp.p_bust + dp.p_timeout, 1.0, places=9)
+
+    def test_websocket_resilience_and_ping_check(self) -> None:
+        """Verify URL config, bounded backoff jitter, HTTP 520 recovery, and --check-ws."""
+        url, ep, app_id = build_deriv_ws_url(f"{FALLBACK_DERIV_WS_ENDPOINT}?app_id=old", "5555")
+        self.assertEqual(url, "wss://ws.binaryws.com/websockets/v3?app_id=5555")
+        self.assertEqual(ep, FALLBACK_DERIV_WS_ENDPOINT)
+        self.assertEqual(app_id, "5555")
+
+        rng = random.Random(7)
+        delays = [compute_backoff_delay(i, base_backoff=0.5, max_backoff=4.0, jitter_ratio=0.25, rng=rng) for i in range(6)]
+        self.assertTrue(all(0.1 <= d <= 4.0 for d in delays))
+
+        class FakeHttp520Error(Exception):
+            def __init__(self) -> None:
+                super().__init__("server rejected WebSocket connection: HTTP 520")
+                self.status_code = 520
+
+        class FakeSocket:
+            def __init__(self) -> None:
+                self.req_id = 1
+
+            async def __aenter__(self) -> "FakeSocket":
+                return self
+
+            async def __aexit__(self, *_: object) -> None:
+                return None
+
+            async def send(self, payload: str) -> None:
+                self.req_id = json.loads(payload)["req_id"]
+
+            async def recv(self) -> str:
+                return json.dumps({"ping": "pong", "req_id": self.req_id})
+
+        class FailingConnect:
+            def __init__(self, fail_times: int) -> None:
+                self.calls = 0
+                self.fail_times = fail_times
+
+            def __call__(self, *_: object, **__: object) -> "FailingConnect":
+                return self
+
+            async def __aenter__(self) -> FakeSocket:
+                self.calls += 1
+                if self.calls <= self.fail_times:
+                    raise FakeHttp520Error()
+                return FakeSocket()
+
+            async def __aexit__(self, *_: object) -> None:
+                return None
+
+        states: list[str] = []
+        recovering_feed = DerivWebSocketFeed(
+            app_id="1089",
+            endpoint=DEFAULT_DERIV_WS_ENDPOINT,
+            max_retries=3,
+            base_backoff=0.01,
+            max_backoff=0.05,
+            connect_fn=FailingConnect(fail_times=1),
+            on_state_change=lambda st: states.append(st.label),
+            rng=random.Random(1),
+        )
+        ok_code, ok_res = asyncio.run(run_ws_check(feed=recovering_feed))
+        self.assertEqual(ok_code, 0)
+        self.assertTrue(ok_res.ok)
+        self.assertEqual(ok_res.attempts, 2)
+        self.assertIn("CONNECTING", states)
+        self.assertIn("RECONNECTING (attempt 1/2)", states)
+        self.assertIn("CONNECTED", states)
+
+        failing_states: list[str] = []
+        failing_feed = DerivWebSocketFeed(
+            app_id="1089",
+            endpoint=DEFAULT_DERIV_WS_ENDPOINT,
+            max_retries=2,
+            base_backoff=0.01,
+            max_backoff=0.02,
+            connect_fn=FailingConnect(fail_times=5),
+            on_state_change=lambda st: failing_states.append(st.label),
+            rng=random.Random(2),
+        )
+        fail_code, fail_res = asyncio.run(run_ws_check(feed=failing_feed))
+        self.assertEqual(fail_code, 1)
+        self.assertFalse(fail_res.ok)
+        self.assertEqual(fail_res.status_code, 520)
+        self.assertIn("ERROR", failing_states)
 
 
 if __name__ == "__main__":

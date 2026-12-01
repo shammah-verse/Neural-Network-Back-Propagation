@@ -18,8 +18,13 @@ import {
   resolveContractOutcome,
 } from './quant/contracts';
 import {
+  DEFAULT_DERIV_WS_ENDPOINT,
+  DERIV_WS_ENDPOINTS,
   DerivWebSocketClient,
+  DerivWsError,
   SimulatedTickGenerator,
+  WsConnectionState,
+  buildDerivWsUrl,
   getSimulatedPayout,
 } from './quant/dataFeed';
 import { buildDataset, buildFeatureVectorAt } from './quant/features';
@@ -115,6 +120,8 @@ export default function App() {
   const [maxQuoteAgeSec, setMaxQuoteAgeSec] = useState<number>(5.0);
   const [retrainEvery, setRetrainEvery] = useState<number>(200);
   const [appId, setAppId] = useState<string>('1089');
+  const [wsEndpoint, setWsEndpoint] = useState<string>(DEFAULT_DERIV_WS_ENDPOINT);
+  const [wsEndpointPreset, setWsEndpointPreset] = useState<string>(DEFAULT_DERIV_WS_ENDPOINT);
 
   // Conservative Sizing, Rollout Stage & Kill-Switch Controls
   const [rolloutStage, setRolloutStage] = useState<RolloutStage>('STAGE_2_LIVE_OBSERVE');
@@ -149,8 +156,24 @@ export default function App() {
   const [wfError, setWfError] = useState<string | null>(null);
 
   // Live streaming & Kill-switch state
-  const [streamStatus, setStreamStatus] = useState<'idle' | 'connecting' | 'streaming' | 'error'>('idle');
+  const [streamStatus, setStreamStatus] = useState<'idle' | 'connecting' | 'reconnecting' | 'streaming' | 'error'>('idle');
   const [streamError, setStreamError] = useState<string | null>(null);
+  const [wsConnState, setWsConnState] = useState<WsConnectionState | null>(null);
+  const [wfDiag, setWfDiag] = useState<{
+    message: string;
+    endpoint?: string;
+    appId?: string;
+    closeCode?: number;
+    hint?: string;
+  } | null>(null);
+  const [streamDiag, setStreamDiag] = useState<{
+    message: string;
+    endpoint?: string;
+    appId?: string;
+    closeCode?: number;
+    hint?: string;
+    retryLabel?: string;
+  } | null>(null);
   const [auditRows, setAuditRows] = useState<LiveAuditRow[]>([]);
   const [pendingScore, setPendingScore] = useState<PendingScore | null>(null);
   const [killed, setKilled] = useState<boolean>(false);
@@ -173,6 +196,8 @@ export default function App() {
   const resolvedBasePRef = useRef<number[]>([]);
   const ticksSinceRetrainRef = useRef<number>(0);
   const stopStreamRef = useRef<(() => void) | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const lastLiveTickAtMsRef = useRef<number | null>(null);
 
   const sessionStatus = useMemo(() => {
     if (killed) return 'KILLED';
@@ -188,6 +213,10 @@ export default function App() {
   };
 
   const stopStream = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
     if (stopStreamRef.current) {
       stopStreamRef.current();
       stopStreamRef.current = null;
@@ -318,9 +347,18 @@ export default function App() {
         const pBase = baseRef.current.predictProba(1)[0];
 
         const gatePassed = Boolean(gateRef.current?.passed);
-        const quoteAgeSec = activeProposal.isSimulated
+        const nowMs = Date.now();
+        const proposalAgeSec = activeProposal.isSimulated
           ? 0
-          : Math.max(0, Math.floor(Date.now() / 1000) - activeProposal.timestamp);
+          : Math.max(0, Math.floor(nowMs / 1000) - activeProposal.timestamp);
+        const tickPauseSec =
+          !activeProposal.isSimulated && lastLiveTickAtMsRef.current !== null
+            ? Math.max(0, (nowMs - lastLiveTickAtMsRef.current) / 1000)
+            : 0;
+        if (!activeProposal.isSimulated) {
+          lastLiveTickAtMsRef.current = nowMs;
+        }
+        const quoteAgeSec = activeProposal.isSimulated ? 0 : Math.max(proposalAgeSec, tickPauseSec);
 
         const recStake = computePositionStake(
           pMlp,
@@ -379,25 +417,88 @@ export default function App() {
     ]
   );
 
+  // Preserve stale_quote safety gate whenever live quotes pause or disconnect
+  useEffect(() => {
+    if (feedMode !== 'live') return;
+    if (streamStatus !== 'streaming' && streamStatus !== 'reconnecting' && streamStatus !== 'error') return;
+
+    const timer = window.setInterval(() => {
+      const prop = proposalRef.current;
+      const pend = pendingRef.current;
+      if (!prop || prop.isSimulated || !pend) return;
+
+      const nowMs = Date.now();
+      const proposalAgeSec = Math.max(0, Math.floor(nowMs / 1000) - prop.timestamp);
+      const tickPauseSec =
+        lastLiveTickAtMsRef.current !== null
+          ? Math.max(0, (nowMs - lastLiveTickAtMsRef.current) / 1000)
+          : 0;
+      const effectiveAgeSec = Math.max(proposalAgeSec, tickPauseSec);
+
+      if (
+        effectiveAgeSec > maxQuoteAgeSec &&
+        pend.holdReason !== 'stale_quote' &&
+        pend.holdReason !== 'gate_failed' &&
+        pend.holdReason !== 'killed'
+      ) {
+        const staleSig = decideSignal({
+          prob: pend.pMlp,
+          payout: pend.payout,
+          minEdge,
+          minEv,
+          gatePassed: Boolean(gateRef.current?.passed),
+          quoteAgeSec: effectiveAgeSec,
+          maxQuoteAgeSec,
+          safetyBuffer: 0.0,
+          killed: killedRef.current,
+          recommendedStake: pend.stake,
+        });
+        const nextPend: PendingScore = {
+          ...pend,
+          action: staleSig.action,
+          holdReason: staleSig.holdReason,
+          stake: 0,
+        };
+        pendingRef.current = nextPend;
+        setPendingScore(nextPend);
+      }
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [feedMode, maxQuoteAgeSec, minEdge, minEv, streamStatus]);
+
   // Execute Walk-Forward Validation & Baseline Gatekeeper
   const handleRunWalkForward = useCallback(async () => {
     stopStream();
     setWfRunning(true);
     setWfError(null);
+    setWfDiag(null);
+    setStreamError(null);
+    setStreamDiag(null);
+    setWsConnState(null);
     resetKillSwitch();
     resolvedYRef.current = [];
     resolvedMlpPRef.current = [];
     resolvedBasePRef.current = [];
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     try {
       let histTicks: TickRecord[];
       let activeProp: ProposalQuote;
 
       if (feedMode === 'live') {
-        const client = new DerivWebSocketClient(appId);
-        const { ticks: fetched, pipSize: resolvedPip } = await client.fetchTicksHistory(symbol, 1200);
+        const client = new DerivWebSocketClient(appId, wsEndpoint, {
+          onStateChange: setWsConnState,
+        });
+        const { ticks: fetched, pipSize: resolvedPip } = await client.fetchTicksHistory(
+          symbol,
+          1200,
+          controller.signal
+        );
         const liveSpec = { ...spec, pipSize: resolvedPip };
-        activeProp = await client.fetchProposal(liveSpec, 1.0);
+        activeProp = await client.fetchProposal(liveSpec, 1.0, controller.signal);
         histTicks = fetched;
       } else {
         const autocorr = simRegime === 'weak_markov' ? 0.18 : 0.0;
@@ -413,6 +514,7 @@ export default function App() {
       setAuditRows([]);
       pendingRef.current = null;
       setPendingScore(null);
+      lastLiveTickAtMsRef.current = null;
 
       const resolvedSpec = { ...spec, pipSize: histTicks[0]?.pipSize ?? pipSize };
       fitLiveModels(histTicks, resolvedSpec);
@@ -431,27 +533,51 @@ export default function App() {
       gateRef.current = summary.baselineGate;
       setWfSummary(summary);
     } catch (err) {
-      setWfError(err instanceof Error ? err.message : String(err));
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      if (err instanceof DerivWsError) {
+        setWfError(err.message);
+        setWfDiag({
+          message: err.message,
+          endpoint: err.endpoint,
+          appId: err.appId,
+          closeCode: err.closeCode,
+          hint: err.handshakeHint,
+        });
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        setWfError(msg);
+        setWfDiag({ message: msg, endpoint: wsEndpoint, appId });
+      }
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setWfRunning(false);
     }
-  }, [appId, feedMode, fitLiveModels, minEdge, minEv, pipSize, simRegime, spec, stopStream, symbol]);
+  }, [appId, feedMode, fitLiveModels, minEdge, minEv, pipSize, simRegime, spec, stopStream, symbol, wsEndpoint]);
 
   useEffect(() => {
     handleRunWalkForward();
     return () => {
+      if (abortControllerRef.current) abortControllerRef.current.abort();
       if (stopStreamRef.current) stopStreamRef.current();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleStartStream = async () => {
+    // Cleanly tear down any stale socket, listeners, or retry timers before opening a new connection
     stopStream();
     setStreamError(null);
+    setStreamDiag(null);
+    setWsConnState(null);
     setStreamStatus('connecting');
     setAuditRows([]);
     pendingRef.current = null;
     setPendingScore(null);
+    lastLiveTickAtMsRef.current = null;
     resolvedYRef.current = [];
     resolvedMlpPRef.current = [];
     resolvedBasePRef.current = [];
@@ -481,15 +607,53 @@ export default function App() {
       return;
     }
 
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const handleWsState = (st: WsConnectionState) => {
+      if (controller.signal.aborted) return;
+      setWsConnState(st);
+      if (st.phase === 'CONNECTING') {
+        setStreamStatus('connecting');
+      } else if (st.phase === 'RECONNECTING') {
+        setStreamStatus('reconnecting');
+        setStreamDiag({
+          message: st.lastError || `Reconnecting to ${st.endpoint}...`,
+          endpoint: st.endpoint,
+          appId: st.appId,
+          closeCode: st.lastCloseCode,
+          hint: st.handshakeHint,
+          retryLabel: st.label,
+        });
+      } else if (st.phase === 'CONNECTED') {
+        setStreamStatus('streaming');
+        setStreamError(null);
+        setStreamDiag(null);
+      } else if (st.phase === 'ERROR') {
+        setStreamStatus('error');
+      }
+    };
+
     try {
-      const client = new DerivWebSocketClient(appId);
-      const { ticks: hist, pipSize: resolvedPip } = await client.fetchTicksHistory(symbol, 900);
+      const client = new DerivWebSocketClient(appId, wsEndpoint, {
+        onStateChange: handleWsState,
+      });
+      const { ticks: hist, pipSize: resolvedPip } = await client.fetchTicksHistory(
+        symbol,
+        900,
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
+
       const liveSpec = { ...spec, pipSize: resolvedPip };
-      const liveProp = await client.fetchProposal(liveSpec, 1.0);
+      const liveProp = await client.fetchProposal(liveSpec, 1.0, controller.signal);
+      if (controller.signal.aborted) return;
+
       ticksRef.current = hist;
       setTicks(hist);
       proposalRef.current = liveProp;
       setProposal(liveProp);
+      lastLiveTickAtMsRef.current = Date.now();
       fitLiveModels(hist, liveSpec);
 
       let tickCount = 0;
@@ -500,7 +664,7 @@ export default function App() {
           tickCount += 1;
           if (tickCount % 15 === 0) {
             client
-              .fetchProposal(liveSpec, 1.0)
+              .fetchProposal(liveSpec, 1.0, controller.signal)
               .then((p) => {
                 proposalRef.current = p;
                 setProposal(p);
@@ -512,16 +676,71 @@ export default function App() {
           }
         },
         (err) => {
-          setStreamError(err.message);
+          if (err instanceof DerivWsError) {
+            setStreamError(err.message);
+            setStreamDiag({
+              message: err.message,
+              endpoint: err.endpoint,
+              appId: err.appId,
+              closeCode: err.closeCode,
+              hint: err.handshakeHint,
+              retryLabel:
+                err.attempts !== undefined && err.maxAttempts !== undefined
+                  ? `Exhausted ${err.attempts}/${err.maxAttempts} reconnect attempts`
+                  : undefined,
+            });
+          } else {
+            setStreamError(err.message);
+            setStreamDiag({
+              message: err.message,
+              endpoint: client.endpoint,
+              appId: client.appId,
+            });
+          }
           setStreamStatus('error');
         },
         () => {
           setStreamStatus('streaming');
-        }
+          setStreamError(null);
+          setStreamDiag(null);
+          // Refresh proposal quote immediately on (re)connect
+          client
+            .fetchProposal(liveSpec, 1.0, controller.signal)
+            .then((p) => {
+              proposalRef.current = p;
+              setProposal(p);
+            })
+            .catch(() => {});
+        },
+        handleWsState
       );
       stopStreamRef.current = unsub;
     } catch (err) {
-      setStreamError(err instanceof Error ? err.message : String(err));
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      if (err instanceof DerivWsError) {
+        setStreamError(err.message);
+        setStreamDiag({
+          message: err.message,
+          endpoint: err.endpoint,
+          appId: err.appId,
+          closeCode: err.closeCode,
+          hint: err.handshakeHint,
+          retryLabel:
+            err.attempts !== undefined && err.maxAttempts !== undefined
+              ? `Failed after ${err.attempts}/${err.maxAttempts} attempts`
+              : undefined,
+        });
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        setStreamError(msg);
+        setStreamDiag({
+          message: msg,
+          endpoint: wsEndpoint,
+          appId,
+        });
+      }
       setStreamStatus('error');
     }
   };
@@ -695,15 +914,63 @@ export default function App() {
             </div>
 
             {feedMode === 'live' ? (
-              <label className="block">
-                <span className="text-xs font-medium text-slate-600">Deriv App ID</span>
-                <input
-                  type="text"
-                  value={appId}
-                  onChange={(e) => setAppId(e.target.value)}
-                  className="mt-1 w-full px-3 py-1.5 text-sm font-mono bg-white border border-slate-200 rounded-md"
-                />
-              </label>
+              <div className="space-y-2.5">
+                <label className="block">
+                  <span className="text-xs font-medium text-slate-600">Deriv App ID</span>
+                  <input
+                    type="text"
+                    value={appId}
+                    onChange={(e) => setAppId(e.target.value)}
+                    placeholder="1089"
+                    className="mt-1 w-full px-3 py-1.5 text-sm font-mono bg-white border border-slate-200 rounded-md"
+                  />
+                </label>
+
+                <label className="block">
+                  <span className="text-xs font-medium text-slate-600">WebSocket Endpoint</span>
+                  <select
+                    value={wsEndpointPreset}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setWsEndpointPreset(val);
+                      if (val !== 'custom') {
+                        setWsEndpoint(val);
+                      }
+                    }}
+                    className="mt-1 w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                  >
+                    {DERIV_WS_ENDPOINTS.map((ep) => (
+                      <option key={ep.value} value={ep.value}>
+                        {ep.label}
+                      </option>
+                    ))}
+                    <option value="custom">Custom WS URL...</option>
+                  </select>
+                </label>
+
+                {wsEndpointPreset === 'custom' && (
+                  <label className="block">
+                    <span className="text-xs font-medium text-slate-600">Custom WS URL</span>
+                    <input
+                      type="text"
+                      value={wsEndpoint}
+                      onChange={(e) => setWsEndpoint(e.target.value)}
+                      placeholder="wss://ws.derivws.com/websockets/v3"
+                      className="mt-1 w-full px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                    />
+                  </label>
+                )}
+
+                <div className="text-[10px] font-mono text-slate-500 break-all bg-slate-50 border border-slate-200 rounded px-2 py-1">
+                  {(() => {
+                    try {
+                      return buildDerivWsUrl(wsEndpoint, appId).url;
+                    } catch (err) {
+                      return err instanceof Error ? err.message : String(err);
+                    }
+                  })()}
+                </div>
+              </div>
             ) : (
               <label className="block">
                 <span className="text-xs font-medium text-slate-600">Synthetic Regime</span>
@@ -1065,22 +1332,43 @@ export default function App() {
           )}
 
           {wfError && (
-            <div className="bg-rose-50 border border-rose-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-4">
-              <div className="text-sm text-rose-800">
-                <strong>Feed / Evaluation Error:</strong> {wfError}
+            <div className="bg-rose-50 border border-rose-200 rounded-lg p-4 flex flex-wrap items-start justify-between gap-4">
+              <div className="text-xs text-rose-900 space-y-1 max-w-3xl">
+                <div className="text-sm font-semibold text-rose-900">
+                  Feed / Walk-Forward Error
+                </div>
+                <div className="font-mono break-all">{wfDiag?.message ?? wfError}</div>
+                {wfDiag && (
+                  <div className="font-mono text-[11px] text-rose-700 flex flex-wrap gap-x-3 gap-y-0.5">
+                    {wfDiag.endpoint && <span>endpoint={wfDiag.endpoint}</span>}
+                    {wfDiag.appId && <span>app_id={wfDiag.appId}</span>}
+                    {wfDiag.closeCode !== undefined && <span>close_code={wfDiag.closeCode}</span>}
+                  </div>
+                )}
+                {wfDiag?.hint && <div className="text-rose-800">{wfDiag.hint}</div>}
               </div>
-              {feedMode === 'live' && (
+              <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => {
-                    setFeedMode('simulate');
-                    setWfError(null);
-                  }}
-                  className="px-3 py-1.5 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
+                  onClick={handleRunWalkForward}
+                  className="px-3 py-1.5 text-xs font-medium text-rose-900 bg-white border border-rose-300 rounded-md hover:bg-rose-100 whitespace-nowrap"
                 >
-                  Switch Explicitly to --simulate
+                  Retry
                 </button>
-              )}
+                {feedMode === 'live' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFeedMode('simulate');
+                      setWfError(null);
+                      setWfDiag(null);
+                    }}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap"
+                  >
+                    Switch Explicitly to --simulate
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -1100,7 +1388,7 @@ export default function App() {
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
-                    {streamStatus === 'streaming' || streamStatus === 'connecting' ? (
+                    {streamStatus === 'streaming' || streamStatus === 'connecting' || streamStatus === 'reconnecting' ? (
                       <button
                         type="button"
                         onClick={stopStream}
@@ -1146,19 +1434,90 @@ export default function App() {
                   </div>
                 )}
 
-                {streamError && (
-                  <div className="mb-4 p-3 bg-rose-50 border border-rose-200 rounded-md flex items-center justify-between gap-3 text-xs text-rose-800">
-                    <span className="inline-flex items-center gap-2">
-                      <WifiOff className="w-4 h-4 shrink-0" />
-                      {streamError}
-                    </span>
+                {feedMode === 'live' && streamStatus === 'reconnecting' && wsConnState && (
+                  <div className="mb-4 p-3.5 bg-amber-50 border border-amber-200 rounded-md flex flex-wrap items-start justify-between gap-3 text-xs text-amber-900">
+                    <div className="space-y-1">
+                      <div className="inline-flex items-center gap-2 font-semibold">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span>{wsConnState.label}</span>
+                        {wsConnState.nextRetryMs !== undefined && (
+                          <span className="font-mono font-normal text-amber-800">
+                            · next attempt in {(wsConnState.nextRetryMs / 1000).toFixed(1)}s
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-mono text-[11px] text-amber-800 flex flex-wrap gap-x-3 gap-y-0.5">
+                        <span>endpoint={wsConnState.endpoint}</span>
+                        <span>app_id={wsConnState.appId}</span>
+                        {wsConnState.lastCloseCode !== undefined && (
+                          <span>close_code={wsConnState.lastCloseCode}</span>
+                        )}
+                      </div>
+                      {wsConnState.handshakeHint && (
+                        <div className="text-amber-800">{wsConnState.handshakeHint}</div>
+                      )}
+                    </div>
                     <button
                       type="button"
                       onClick={handleStartStream}
-                      className="px-2.5 py-1 bg-white border border-rose-300 rounded text-rose-900 font-medium hover:bg-rose-100 whitespace-nowrap"
+                      className="px-2.5 py-1 bg-white border border-amber-300 rounded text-amber-900 font-medium hover:bg-amber-100 whitespace-nowrap shrink-0"
                     >
-                      Retry
+                      Retry Now
                     </button>
+                  </div>
+                )}
+
+                {streamError && (
+                  <div className="mb-4 p-3.5 bg-rose-50 border border-rose-200 rounded-md flex flex-wrap items-start justify-between gap-3 text-xs text-rose-900">
+                    <div className="space-y-1 max-w-3xl">
+                      <div className="inline-flex items-center gap-2 font-semibold text-rose-900">
+                        <WifiOff className="w-4 h-4 shrink-0" />
+                        <span>Live WebSocket Error</span>
+                        {streamDiag?.retryLabel && (
+                          <span className="font-mono font-normal text-rose-700">
+                            · {streamDiag.retryLabel}
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-mono break-all text-rose-800">
+                        {streamDiag?.message ?? streamError}
+                      </div>
+                      {streamDiag && (
+                        <div className="font-mono text-[11px] text-rose-700 flex flex-wrap gap-x-3 gap-y-0.5">
+                          {streamDiag.endpoint && <span>endpoint={streamDiag.endpoint}</span>}
+                          {streamDiag.appId && <span>app_id={streamDiag.appId}</span>}
+                          {streamDiag.closeCode !== undefined && (
+                            <span>close_code={streamDiag.closeCode}</span>
+                          )}
+                        </div>
+                      )}
+                      {streamDiag?.hint && (
+                        <div className="text-rose-800">{streamDiag.hint}</div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleStartStream}
+                        className="px-2.5 py-1 bg-white border border-rose-300 rounded text-rose-900 font-medium hover:bg-rose-100 whitespace-nowrap"
+                      >
+                        Retry
+                      </button>
+                      {feedMode === 'live' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            stopStream();
+                            setStreamError(null);
+                            setStreamDiag(null);
+                            setFeedMode('simulate');
+                          }}
+                          className="px-2.5 py-1 bg-white border border-slate-300 rounded text-slate-800 font-medium hover:bg-slate-50 whitespace-nowrap"
+                        >
+                          Use --simulate
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -1229,8 +1588,18 @@ export default function App() {
                     </div>
                     <div className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
                       {liveCalibration
-                        ? `${liveCalibration.nTrades} trades / ${liveCalibration.n} ticks`
-                        : `Stream: ${streamStatus.toUpperCase()}`}
+                        ? `${liveCalibration.nTrades} trades / ${liveCalibration.n} ticks · ${
+                            feedMode === 'live'
+                              ? wsConnState?.label ?? streamStatus.toUpperCase()
+                              : streamStatus === 'streaming'
+                                ? 'SIMULATED'
+                                : streamStatus.toUpperCase()
+                          }`
+                        : `Stream: ${
+                            feedMode === 'live'
+                              ? wsConnState?.label ?? streamStatus.toUpperCase()
+                              : streamStatus.toUpperCase()
+                          }`}
                     </div>
                   </div>
                 </div>

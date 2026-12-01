@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import csv
 import json
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,7 +29,15 @@ from deriv_quant_lab.contracts import (
     decide_signal,
     resolve_contract_outcome,
 )
-from deriv_quant_lab.data_feed import DEFAULT_PIP_SIZES, DerivWebSocketFeed, SimulatedTickFeed
+from deriv_quant_lab.data_feed import (
+    DEFAULT_DERIV_WS_ENDPOINT,
+    DEFAULT_PIP_SIZES,
+    DerivWebSocketError,
+    DerivWebSocketFeed,
+    SimulatedTickFeed,
+    WsConnectionState,
+    WsPingResult,
+)
 from deriv_quant_lab.features import build_dataset, build_feature_vector_at
 from deriv_quant_lab.model import (
     EmpiricalBaseRateBaseline,
@@ -409,6 +418,28 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-consec-losses", type=int, default=4, help="Kill-switch max consecutive losses")
     parser.add_argument("--history-count", type=int, default=1200, help="Initial historical tick count")
     parser.add_argument("--app-id", default="1089", help="Deriv App ID for live WebSocket")
+    parser.add_argument(
+        "--ws-url",
+        default=DEFAULT_DERIV_WS_ENDPOINT,
+        help=f"Deriv WebSocket endpoint URL (default: {DEFAULT_DERIV_WS_ENDPOINT})",
+    )
+    parser.add_argument(
+        "--ws-retries",
+        type=int,
+        default=3,
+        help="Max bounded retry attempts for RPC / --check-ws handshake",
+    )
+    parser.add_argument(
+        "--max-quote-age",
+        type=float,
+        default=5.0,
+        help="Max proposal/quote age in seconds before stale_quote gate forces HOLD",
+    )
+    parser.add_argument(
+        "--check-ws",
+        action="store_true",
+        help="Run WebSocket ping self-test against --ws-url and --app-id, then exit",
+    )
     parser.add_argument("--audit-dir", default="audit_logs", help="Directory for CSV/JSONL audit logs")
     parser.add_argument(
         "--simulate",
@@ -419,7 +450,62 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-async def run_cli(args: argparse.Namespace) -> None:
+def _print_ws_state(state: WsConnectionState) -> None:
+    extra = []
+    if state.status_code is not None:
+        extra.append(f"http={state.status_code}")
+    if state.close_code is not None:
+        extra.append(f"close={state.close_code}")
+    if state.next_retry_sec is not None:
+        extra.append(f"backoff={state.next_retry_sec:.2f}s")
+    suffix = f" ({', '.join(extra)})" if extra else ""
+    print(f"[WS STATE] {state.label} | url={state.url}{suffix}")
+
+
+async def run_ws_check(
+    app_id: str = "1089",
+    ws_url: str = DEFAULT_DERIV_WS_ENDPOINT,
+    max_retries: int = 3,
+    feed: Optional[DerivWebSocketFeed] = None,
+) -> tuple[int, WsPingResult]:
+    client = feed or DerivWebSocketFeed(
+        app_id=app_id,
+        endpoint=ws_url,
+        max_retries=max_retries,
+        on_state_change=_print_ws_state,
+    )
+    result = await client.ping_check()
+    if result.ok:
+        print(
+            f"[WS CHECK OK] url={result.url} | attempts={result.attempts} | "
+            f"pong_latency_ms={result.latency_ms:.2f} | {result.detail}"
+        )
+        return 0, result
+
+    code_parts = []
+    if result.status_code is not None:
+        code_parts.append(f"http_status={result.status_code}")
+    if result.close_code is not None:
+        code_parts.append(f"close_code={result.close_code}")
+    code_str = " ".join(code_parts) if code_parts else "status=unknown"
+    print(
+        f"[WS CHECK FAILED] url={result.url} | attempts={result.attempts} | {code_str} | {result.detail}",
+        file=sys.stderr,
+    )
+    if result.hint:
+        print(f"[WS CHECK HINT] {result.hint}", file=sys.stderr)
+    return 1, result
+
+
+async def run_cli(args: argparse.Namespace) -> int:
+    if args.check_ws:
+        exit_code, _ = await run_ws_check(
+            app_id=args.app_id,
+            ws_url=args.ws_url,
+            max_retries=args.ws_retries,
+        )
+        return exit_code
+
     family = ContractFamily(args.contract)
     side = ContractSide(args.side) if args.side else DEFAULT_SIDE_BY_CONTRACT[family]
     pip_size = DEFAULT_PIP_SIZES.get(args.symbol, 2)
@@ -445,6 +531,7 @@ async def run_cli(args: argparse.Namespace) -> None:
         sizing_mode=LiveSizingMode(args.sizing),
         bankroll=args.bankroll,
         base_stake=args.base_stake,
+        max_quote_age_sec=args.max_quote_age,
         kill_switch=KillSwitchConfig(
             max_daily_loss=args.max_daily_loss,
             max_consecutive_losses=args.max_consec_losses,
@@ -471,46 +558,78 @@ async def run_cli(args: argparse.Namespace) -> None:
             count += 1
             if count >= args.sim_ticks:
                 break
-        return
+        return 0
 
-    feed = DerivWebSocketFeed(app_id=args.app_id)
-    resolved_pip = await feed.fetch_pip_size(spec.symbol)
-    spec = ContractSpec(
-        family=spec.family,
-        side=spec.side,
-        symbol=spec.symbol,
-        barrier=spec.barrier,
-        target_digit=spec.target_digit,
-        lookback=spec.lookback,
-        pip_size=resolved_pip,
+    feed = DerivWebSocketFeed(
+        app_id=args.app_id,
+        endpoint=args.ws_url,
+        max_retries=args.ws_retries,
+        on_state_change=_print_ws_state,
     )
-    engine.spec = spec
-    print(f"[LIVE DERIV WS] Fetching {args.history_count} historical ticks for {spec.symbol} (pip_size={resolved_pip})...")
-    engine.ticks = await feed.fetch_ticks_history(spec.symbol, count=args.history_count, pip_size=resolved_pip)
-    proposal = await feed.fetch_proposal(spec, stake=1.0)
-    engine.fit_models(payout=proposal.payout)
-    print(f"[GATE] {engine.gate_result.reason if engine.gate_result else 'N/A'}")
-    print(
-        f"[LIVE PROPOSAL] {spec.side.value} payout={proposal.payout:.4f} break_even_p={proposal.break_even_p:.4f}"
-    )
+    try:
+        resolved_pip = await feed.fetch_pip_size(spec.symbol)
+        spec = ContractSpec(
+            family=spec.family,
+            side=spec.side,
+            symbol=spec.symbol,
+            barrier=spec.barrier,
+            target_digit=spec.target_digit,
+            lookback=spec.lookback,
+            pip_size=resolved_pip,
+        )
+        engine.spec = spec
+        print(
+            f"[LIVE DERIV WS] Fetching {args.history_count} historical ticks for {spec.symbol} "
+            f"(pip_size={resolved_pip}, url={feed.url})..."
+        )
+        engine.ticks = await feed.fetch_ticks_history(spec.symbol, count=args.history_count, pip_size=resolved_pip)
+        proposal = await feed.fetch_proposal(spec, stake=1.0)
+        engine.fit_models(payout=proposal.payout)
+        print(f"[GATE] {engine.gate_result.reason if engine.gate_result else 'N/A'}")
+        print(
+            f"[LIVE PROPOSAL] {spec.side.value} payout={proposal.payout:.4f} break_even_p={proposal.break_even_p:.4f}"
+        )
 
-    tick_counter = 0
-    async for tk in feed.stream_ticks(spec.symbol, pip_size=resolved_pip):
-        tick_counter += 1
-        if tick_counter % 15 == 0:
-            proposal = await feed.fetch_proposal(spec, stake=1.0)
-        audit = engine.on_tick(tk, proposal)
-        if audit is not None:
-            print(
-                f"[LIVE] t={audit['epoch_t1']} q={audit['quote_t1']:.{resolved_pip}f} "
-                f"d={audit['digit_t1']} | {audit['action']}({audit['hold_reason']}) p={audit['p_mlp']:.4f} "
-                f"be={audit['break_even_p']:.4f} ev={audit['ev']:+.4f} y={audit['outcome']} | {engine.rolling_calibration_line()}"
-            )
+        tick_counter = 0
+        last_tick_wall_ts: Optional[float] = None
+        async for tk in feed.stream_ticks(spec.symbol, pip_size=resolved_pip):
+            now_wall = time.time()
+            tick_counter += 1
+            tick_gap = (now_wall - last_tick_wall_ts) if last_tick_wall_ts is not None else 0.0
+            last_tick_wall_ts = now_wall
+
+            effective_now = now_wall
+            if tick_gap > args.max_quote_age:
+                # Preserve stale_quote safety gate whenever quotes pause or reconnect
+                effective_now = max(now_wall, proposal.timestamp + tick_gap)
+
+            audit = engine.on_tick(tk, proposal, now_epoch=effective_now)
+
+            if tick_counter % 15 == 0 or (now_wall - proposal.timestamp) > args.max_quote_age:
+                try:
+                    proposal = await feed.fetch_proposal(spec, stake=1.0)
+                except DerivWebSocketError as prop_err:
+                    print(f"[PROPOSAL WARN] {prop_err} (retaining stale_quote check)", file=sys.stderr)
+
+            if audit is not None:
+                print(
+                    f"[LIVE] t={audit['epoch_t1']} q={audit['quote_t1']:.{resolved_pip}f} "
+                    f"d={audit['digit_t1']} | {audit['action']}({audit['hold_reason']}) p={audit['p_mlp']:.4f} "
+                    f"be={audit['break_even_p']:.4f} ev={audit['ev']:+.4f} y={audit['outcome']} | {engine.rolling_calibration_line()}"
+                )
+    except DerivWebSocketError as err:
+        print(f"[LIVE WS ERROR] {err}", file=sys.stderr)
+        if err.hint:
+            print(f"[LIVE WS HINT] {err.hint}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def main() -> None:
     args = parse_args()
-    asyncio.run(run_cli(args))
+    exit_code = asyncio.run(run_cli(args))
+    if exit_code != 0:
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

@@ -17,8 +17,11 @@ pip install -r deriv_quant_lab/requirements.txt
 # Run automated verification tests (FD gradient check, zero leakage, DP math)
 python3 -m unittest deriv_quant_lab/tests/test_quant_lab.py
 
+# Check Deriv WebSocket handshake / pong latency (exits non-zero on failure)
+python3 -m deriv_quant_lab.live_engine --check-ws --app-id 1089 --ws-url wss://ws.derivws.com/websockets/v3
+
 # Run live scoring engine against Deriv WebSocket (R_100 Over 4)
-python3 -m deriv_quant_lab.live_engine --symbol R_100 --contract over_under --barrier 4 --min-edge 0.01
+python3 -m deriv_quant_lab.live_engine --symbol R_100 --contract over_under --barrier 4 --min-edge 0.01 --ws-url wss://ws.derivws.com/websockets/v3
 
 # Run explicit synthetic simulation mode
 python3 -m deriv_quant_lab.live_engine --symbol R_100 --contract even_odd --simulate --sim-ticks 100
